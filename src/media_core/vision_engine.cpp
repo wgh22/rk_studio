@@ -7,8 +7,11 @@
 #include <memory>
 #include <sstream>
 #include <utility>
+#include <vector>
 
 #include <gst/gst.h>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 #include <QMetaObject>
 
 #include "rk_studio/infra/runtime.h"
@@ -29,6 +32,17 @@ bool CanRunVisionPipeline(AppState state) {
          state == AppState::kPreviewing ||
          state == AppState::kStreaming ||
          state == AppState::kRecording;
+}
+
+cv::Mat FrameRefToRgbMat(const rkstudio::vision::FrameRef& frame) {
+  if (frame.mapped_ptr == nullptr || frame.width <= 0 || frame.height <= 0 || frame.stride <= 0) {
+    return {};
+  }
+  if (frame.pixel_format != rkstudio::vision::PixelFormat::kRgb) {
+    return {};
+  }
+  return cv::Mat(frame.height, frame.width, CV_8UC3,
+                 const_cast<uint8_t*>(frame.mapped_ptr), frame.stride);
 }
 
 std::string DeriveSelfpathDevice(const std::string& mainpath_device, std::string* err) {
@@ -395,6 +409,10 @@ void VisionEngine::StopMediapipeProcessor() {
     std::lock_guard<std::mutex> lock(mediapipe_frame_mu_);
     mediapipe_camera_id_.clear();
   }
+  {
+    std::lock_guard<std::mutex> lock(latest_mediapipe_frame_mu_);
+    latest_mediapipe_frame_.reset();
+  }
 }
 
 void VisionEngine::OnMediapipeSample(GstSample* sample) {
@@ -415,6 +433,11 @@ void VisionEngine::OnMediapipeSample(GstSample* sample) {
   if (!mediapipe_logged_path_) {
     std::cerr << "[mediapipe] NV12->RGB path: RGA hardware\n";
     mediapipe_logged_path_ = true;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(latest_mediapipe_frame_mu_);
+    latest_mediapipe_frame_ = *rgb_frame;
   }
 
   vision::VisionFrame vision_frame;
@@ -572,6 +595,55 @@ void VisionEngine::PollYoloResults() {
     }
     emit YoloResultReady(output_result);
   }
+}
+
+bool VisionEngine::TakeLatestMediapipeSnapshotJpeg(const std::filesystem::path& output_dir,
+                                                   int jpeg_quality,
+                                                   std::string* output_path,
+                                                   std::string* err) const {
+  if (output_path == nullptr) {
+    if (err) *err = "output path pointer is null";
+    return false;
+  }
+
+  vision::FrameRef latest_frame;
+  {
+    std::lock_guard<std::mutex> lock(latest_mediapipe_frame_mu_);
+    if (!latest_mediapipe_frame_.has_value()) {
+      if (err) *err = "no Mediapipe frame snapshot is available";
+      return false;
+    }
+    latest_frame = *latest_mediapipe_frame_;
+  }
+
+  cv::Mat rgb = FrameRefToRgbMat(latest_frame);
+  if (rgb.empty()) {
+    if (err) *err = "latest Mediapipe snapshot is not a valid RGB frame";
+    return false;
+  }
+
+  try {
+    std::filesystem::create_directories(output_dir);
+  } catch (const std::exception& ex) {
+    if (err) *err = std::string("failed to create snapshot dir: ") + ex.what();
+    return false;
+  }
+
+  const std::filesystem::path output_file = output_dir / (
+      "mediapipe-" + latest_frame.camera_id + "-" +
+      std::to_string(latest_frame.pts_ns) + "-" +
+      std::to_string(rkinfra::ClockMonotonicNs()) + ".jpg");
+
+  cv::Mat bgr;
+  cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR);
+  const std::vector<int> params{cv::IMWRITE_JPEG_QUALITY, std::clamp(jpeg_quality, 1, 100)};
+  if (!cv::imwrite(output_file.string(), bgr, params)) {
+    if (err) *err = "failed to write Mediapipe snapshot jpeg";
+    return false;
+  }
+
+  *output_path = output_file.string();
+  return true;
 }
 
 }  // namespace rkstudio::media

@@ -151,7 +151,10 @@ GestureRecognition RecognizeHandGesture(const std::vector<cv::Point2f>& points) 
 
   int folded_count = 0;
   int extended_count = 0;
-  for (const auto& finger : kFingers) {
+  std::array<bool, 4> finger_extended{};
+  std::array<bool, 4> finger_folded{};
+  for (size_t finger_index = 0; finger_index < kFingers.size(); ++finger_index) {
+    const auto& finger = kFingers[finger_index];
     const int mcp = finger[0];
     const int pip = finger[1];
     const int tip = finger[2];
@@ -164,9 +167,11 @@ GestureRecognition RecognizeHandGesture(const std::vector<cv::Point2f>& points) 
                                   PointDist(points[tip], points[mcp]) < 0.55f * palm_size;
     if (extended_by_axis && extended_far_from_mcp) {
       ++extended_count;
+      finger_extended[finger_index] = true;
     }
     if (folded_by_axis || folded_near_palm) {
       ++folded_count;
+      finger_folded[finger_index] = true;
     }
   }
 
@@ -193,6 +198,24 @@ GestureRecognition RecognizeHandGesture(const std::vector<cv::Point2f>& points) 
   if (folded_count == 4 && thumb_folded) {
     result.gesture = "fist";
     result.score = std::clamp(0.60f + 0.08f * static_cast<float>(folded_count), 0.0f, 1.0f);
+    return result;
+  }
+
+  const bool index_extended = finger_extended[0];
+  const bool middle_folded = finger_folded[1];
+  const bool ring_folded = finger_folded[2];
+  const bool little_folded = finger_folded[3];
+  const float index_length = PointDist(points[5], points[8]);
+  const float middle_spacing = PointDist(points[8], points[12]);
+  if (index_extended && middle_folded && ring_folded && little_folded &&
+      index_length > 0.72f * palm_size &&
+      middle_spacing > 0.18f * palm_size) {
+    result.gesture = "pointing_index";
+    result.score = std::clamp(
+        0.62f +
+            std::min(0.12f, (index_length / std::max(palm_size, 1.0f) - 0.72f) * 0.35f) +
+            (thumb_folded ? 0.05f : 0.0f),
+        0.0f, 1.0f);
     return result;
   }
 

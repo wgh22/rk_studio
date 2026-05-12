@@ -108,4 +108,21 @@ struct YoloResult {
   std::string error;
 };
 
+struct MultimodalTarget {
+  std::string name;
+  RoiRect bbox;
+  float confidence = 0.0f;
+};
+
+struct MultimodalResult {
+  std::string scene;
+  std::string status;
+  std::string summary;
+  std::optional<MultimodalTarget> target;
+  std::string intent;
+  std::vector<std::string> suggestions;
+  float latency_ms = 0.0f;
+  std::string raw;
+};
+
 }  // namespace rkstudio::vision

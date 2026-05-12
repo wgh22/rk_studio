@@ -23,6 +23,8 @@ class PreviewTileWidget : public QWidget {
   void ClearMediapipeResult();
   void SetYoloResult(const vision::YoloResult& result);
   void ClearYoloResult();
+  void SetMultimodalResult(const vision::MultimodalResult& result);
+  void ClearMultimodalResult();
 
  signals:
   void WindowRebound(QString camera_id, WId window_id);

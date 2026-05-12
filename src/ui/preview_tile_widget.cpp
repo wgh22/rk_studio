@@ -51,12 +51,23 @@ class ResultOverlayWidget final : public QWidget {
     update();
   }
 
+  void SetMultimodalResult(const vision::MultimodalResult& result) {
+    multimodal_result_ = result;
+    update();
+  }
+
+  void ClearMultimodalResult() {
+    multimodal_result_.reset();
+    update();
+  }
+
  protected:
   void paintEvent(QPaintEvent*) override {
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
     DrawMediapipe(painter, rect());
     DrawYolo(painter, rect());
+    DrawMultimodal(painter, rect());
     DrawDebug(painter, rect());
   }
 
@@ -69,9 +80,22 @@ class ResultOverlayWidget final : public QWidget {
     if (source_w <= 0 || source_h <= 0 || target.width() <= 0 || target.height() <= 0) {
       return QRectF(target);
     }
-    // ximagesink keeps the source frame anchored at the top-left. Extra area
-    // is black when the window is larger; the frame is clipped when smaller.
-    return QRectF(target.left(), target.top(), source_w, source_h);
+    const qreal source_aspect =
+        static_cast<qreal>(source_w) / static_cast<qreal>(std::max(1, source_h));
+    const qreal target_aspect =
+        static_cast<qreal>(target.width()) / static_cast<qreal>(std::max(1, target.height()));
+
+    qreal content_w = target.width();
+    qreal content_h = target.height();
+    if (source_aspect > target_aspect) {
+      content_h = content_w / source_aspect;
+    } else {
+      content_w = content_h * source_aspect;
+    }
+
+    const qreal offset_x = target.left() + (target.width() - content_w) * 0.5;
+    const qreal offset_y = target.top() + (target.height() - content_h) * 0.5;
+    return QRectF(offset_x, offset_y, content_w, content_h);
   }
 
   static QPointF MapPoint(const QRect& target,
@@ -80,10 +104,8 @@ class ResultOverlayWidget final : public QWidget {
                           float x,
                           float y) {
     const QRectF content = VideoContentRect(target, source_w, source_h);
-    const float scale_x = static_cast<float>(content.width()) /
-                          static_cast<float>(std::max(1, source_w));
-    const float scale_y = static_cast<float>(content.height()) /
-                          static_cast<float>(std::max(1, source_h));
+    const float scale_x = static_cast<float>(content.width()) / static_cast<float>(std::max(1, source_w));
+    const float scale_y = static_cast<float>(content.height()) / static_cast<float>(std::max(1, source_h));
     return QPointF(content.left() + x * scale_x, content.top() + y * scale_y);
   }
 
@@ -219,8 +241,68 @@ class ResultOverlayWidget final : public QWidget {
     }
   }
 
+  void DrawMultimodal(QPainter& painter, const QRect& target) {
+    if (!multimodal_result_.has_value()) {
+      return;
+    }
+
+    const auto [source_w, source_h] = CurrentSourceSize();
+    if (source_w <= 0 || source_h <= 0) {
+      return;
+    }
+
+    painter.setFont(QFont(painter.font().family(), 11, QFont::DemiBold));
+    const QColor accent(255, 70, 70);
+    const QColor panel(20, 20, 20, 190);
+    QRectF label_box(
+        target.left() + 8,
+        target.top() + 8,
+        std::max(180, painter.fontMetrics().horizontalAdvance(
+                           QString::fromStdString(multimodal_result_->summary)) + 16),
+        painter.fontMetrics().height() + 10);
+    painter.fillRect(label_box, panel);
+    painter.setPen(accent);
+    painter.drawRect(label_box);
+    painter.drawText(label_box.adjusted(8, 0, -8, 0),
+                     Qt::AlignVCenter | Qt::AlignLeft,
+                     QString::fromStdString(multimodal_result_->summary));
+
+    if (!multimodal_result_->target.has_value()) {
+      return;
+    }
+
+    const auto& target_bbox = multimodal_result_->target->bbox;
+    const float x1 = static_cast<float>(target_bbox.x1) * source_w / 1000.0f;
+    const float y1 = static_cast<float>(target_bbox.y1) * source_h / 1000.0f;
+    const float x2 = static_cast<float>(target_bbox.x2) * source_w / 1000.0f;
+    const float y2 = static_cast<float>(target_bbox.y2) * source_h / 1000.0f;
+    const QRectF box(MapPoint(target, source_w, source_h, x1, y1),
+                     MapPoint(target, source_w, source_h, x2, y2));
+    const QRectF normalized = box.normalized();
+
+    painter.setPen(QPen(accent, 3));
+    painter.setBrush(Qt::NoBrush);
+    painter.drawRect(normalized);
+
+    const QString target_label = QString("%1  %2")
+                                     .arg(QString::fromStdString(multimodal_result_->target->name))
+                                     .arg(multimodal_result_->target->confidence, 0, 'f', 2);
+    const QRect target_rect = painter.fontMetrics().boundingRect(target_label).adjusted(-4, -2, 4, 2);
+    QRectF target_box(normalized.left(), normalized.bottom() + 4,
+                      target_rect.width(), target_rect.height());
+    if (target_box.bottom() > target.bottom()) {
+      target_box.moveTop(normalized.top() - target_rect.height());
+    }
+    painter.fillRect(target_box, accent);
+    painter.setPen(Qt::black);
+    painter.drawText(target_box.adjusted(4, 0, -4, 0),
+                     Qt::AlignVCenter | Qt::AlignLeft,
+                     target_label);
+  }
+
   std::optional<vision::MediapipeResult> mediapipe_result_;
   std::optional<vision::YoloResult> yolo_result_;
+  std::optional<vision::MultimodalResult> multimodal_result_;
 };
 
 }  // namespace
@@ -235,7 +317,7 @@ PreviewTileWidget::PreviewTileWidget(QString camera_id, QWidget* parent)
 
   title_ = new QLabel(camera_id_, this);
   title_->setStyleSheet("font-weight: 600; color: #f3f3f3;");
-  status_ = new QLabel(QStringLiteral("未启动"), this);
+  status_ = new QLabel(QStringLiteral("idle"), this);
   status_->setStyleSheet("color: #bdbdbd;");
 
   video_container_ = new QWidget(this);
@@ -251,8 +333,6 @@ PreviewTileWidget::PreviewTileWidget(QString camera_id, QWidget* parent)
   sink_host_->installEventFilter(this);
   installEventFilter(this);
 
-  // Keep the drawing layer outside the native video window. Painting a
-  // translucent QWidget inside ximagesink's window causes X11 expose flicker.
   overlay_ = new ResultOverlayWidget();
 
   layout->addWidget(title_);
@@ -331,8 +411,7 @@ void PreviewTileWidget::UpdateOverlayGeometry() {
       tracked_window_->installEventFilter(this);
     }
   }
-  if (!isVisible() || !sink_host_->isVisible() || window() == nullptr ||
-      window()->isMinimized()) {
+  if (!isVisible() || !sink_host_->isVisible() || window() == nullptr || window()->isMinimized()) {
     overlay_->hide();
     return;
   }
@@ -376,6 +455,20 @@ void PreviewTileWidget::ClearYoloResult() {
   UpdateOverlayGeometry();
   if (auto* overlay = static_cast<ResultOverlayWidget*>(overlay_)) {
     overlay->ClearYoloResult();
+  }
+}
+
+void PreviewTileWidget::SetMultimodalResult(const vision::MultimodalResult& result) {
+  UpdateOverlayGeometry();
+  if (auto* overlay = static_cast<ResultOverlayWidget*>(overlay_)) {
+    overlay->SetMultimodalResult(result);
+  }
+}
+
+void PreviewTileWidget::ClearMultimodalResult() {
+  UpdateOverlayGeometry();
+  if (auto* overlay = static_cast<ResultOverlayWidget*>(overlay_)) {
+    overlay->ClearMultimodalResult();
   }
 }
 

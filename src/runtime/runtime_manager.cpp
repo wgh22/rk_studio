@@ -36,10 +36,13 @@ RuntimeManager::RuntimeManager(QObject* parent) : QObject(parent) {
   qRegisterMetaType<rkstudio::TelemetryEvent>();
   qRegisterMetaType<rkstudio::vision::MediapipeResult>();
   qRegisterMetaType<rkstudio::vision::YoloResult>();
+  qRegisterMetaType<rkstudio::vision::MultimodalResult>();
 
   media_engine_ = new media::MediaEngine(this);
   vision_engine_ = new media::VisionEngine(this);
+  multimodal_engine_ = new media::MultimodalEngine(this);
   vision_engine_->SetZenohPublisher(&zenoh_publisher_);
+  multimodal_engine_->SetVisionEngine(vision_engine_);
   entity_registration_timer_ = new QTimer(this);
   entity_registration_timer_->setInterval(5000);
   connect(entity_registration_timer_, &QTimer::timeout, this, [this]() {
@@ -70,6 +73,10 @@ RuntimeManager::RuntimeManager(QObject* parent) : QObject(parent) {
             media_engine_->UpdateYoloResult(result);
             emit YoloResultReady(result);
           });
+  connect(vision_engine_, &media::VisionEngine::MediapipeResultReady,
+          multimodal_engine_, &media::MultimodalEngine::OnMediapipeResult);
+  connect(multimodal_engine_, &media::MultimodalEngine::MultimodalResultReady,
+          this, &RuntimeManager::MultimodalResultReady);
 
   vision_engine_->SetCallbacks({
       [this](const TelemetryEvent& event) {
@@ -88,11 +95,13 @@ RuntimeManager::~RuntimeManager() {
 void RuntimeManager::LoadBoardConfig(const BoardConfig& board_config) {
   media_engine_->LoadBoardConfig(board_config);
   vision_engine_->LoadBoardConfig(board_config);
+  multimodal_engine_->LoadBoardConfig(board_config);
 }
 
 void RuntimeManager::ApplySessionProfile(const SessionProfile& profile) {
   media_engine_->ApplySessionProfile(profile);
   vision_engine_->ApplySessionProfile(profile);
+  multimodal_engine_->ApplySessionProfile(profile);
 }
 
 bool RuntimeManager::StartPreview(std::string* err) {
@@ -107,6 +116,7 @@ bool RuntimeManager::StartPreview(std::string* err) {
   }
 
   vision_engine_->SetSessionWriter(nullptr);
+  multimodal_engine_->SetSessionWriter(nullptr);
   if (!vision_engine_->SyncForState(AppState::kPreviewing, err)) {
     media_engine_->StopPreview();
     EnterErrorState();
@@ -133,8 +143,10 @@ bool RuntimeManager::StartRecording(std::string* err) {
   }
 
   vision_engine_->SetSessionWriter(media_engine_->session_writer());
+  multimodal_engine_->SetSessionWriter(media_engine_->session_writer());
   if (!vision_engine_->SyncForState(AppState::kRecording, err)) {
     vision_engine_->SetSessionWriter(nullptr);
+    multimodal_engine_->SetSessionWriter(nullptr);
     media_engine_->StopRecording(false);
     EnterErrorState();
     return false;
@@ -288,6 +300,7 @@ void RuntimeManager::StopRecording() {
   }
   vision_engine_->StopPipelines();
   vision_engine_->SetSessionWriter(nullptr);
+  multimodal_engine_->SetSessionWriter(nullptr);
   media_engine_->StopRecording(true);
   std::string err;
   if (!vision_engine_->SyncForState(AppState::kIdle, &err)) {
@@ -325,6 +338,11 @@ void RuntimeManager::StopAll() {
   StopEntityRegistrationHeartbeat();
   entity_registered_ = false;
   zenoh_publisher_.Stop();
+  if (multimodal_engine_->enabled()) {
+    std::string multimodal_err;
+    multimodal_engine_->SetEnabled(false, &multimodal_err);
+  }
+  multimodal_engine_->SetSessionWriter(nullptr);
   if (state_ == AppState::kRecording) {
     vision_engine_->StopAll();
     vision_engine_->SetSessionWriter(nullptr);
@@ -354,6 +372,10 @@ bool RuntimeManager::ToggleMediapipe(bool enable, std::string* err) {
     return false;
   }
   if (!enable) {
+    if (multimodal_engine_->enabled()) {
+      std::string multimodal_err;
+      multimodal_engine_->SetEnabled(false, &multimodal_err);
+    }
     media_engine_->ClearMediapipeResult(
         media_engine_->session_profile().selected_mediapipe_camera);
   }
@@ -382,12 +404,32 @@ bool RuntimeManager::ToggleYolo(bool enable, std::string* err) {
   return true;
 }
 
+bool RuntimeManager::ToggleMultimodal(bool enable, std::string* err) {
+  if (state_ == AppState::kRecording) {
+    if (err) *err = "cannot change multimodal interaction while recording";
+    return false;
+  }
+  if (enable && !vision_engine_->mediapipe_enabled()) {
+    if (err) *err = "start Mediapipe before enabling multimodal interaction";
+    return false;
+  }
+  return multimodal_engine_->SetEnabled(enable, err);
+}
+
+void RuntimeManager::SetMultimodalPrompt(const std::string& prompt) {
+  multimodal_engine_->SetPromptExtra(prompt);
+}
+
 bool RuntimeManager::mediapipe_enabled() const {
   return vision_engine_->mediapipe_enabled();
 }
 
 bool RuntimeManager::yolo_enabled() const {
   return vision_engine_->yolo_enabled();
+}
+
+bool RuntimeManager::multimodal_enabled() const {
+  return multimodal_engine_->enabled();
 }
 
 bool RuntimeManager::zenoh_enabled() const {
@@ -422,6 +464,7 @@ void RuntimeManager::SetState(AppState state) {
 void RuntimeManager::EnterErrorState() {
   vision_engine_->StopPipelines();
   vision_engine_->SetSessionWriter(nullptr);
+  multimodal_engine_->SetSessionWriter(nullptr);
   SetState(AppState::kError);
 }
 
@@ -441,6 +484,7 @@ void RuntimeManager::OnFatalCameraFailure() {
   }
   vision_engine_->StopPipelines();
   vision_engine_->SetSessionWriter(nullptr);
+  multimodal_engine_->SetSessionWriter(nullptr);
   media_engine_->StopRecording(false);
   SetState(AppState::kError);
 }

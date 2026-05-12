@@ -9,6 +9,7 @@
 #include "rk_studio/domain/types.h"
 #include "rk_studio/infra/zenoh_publisher.h"
 #include "rk_studio/media_core/media_engine.h"
+#include "rk_studio/media_core/multimodal_engine.h"
 #include "rk_studio/media_core/vision_engine.h"
 
 namespace rkstudio::runtime {
@@ -36,9 +37,12 @@ class RuntimeManager : public QObject {
   void BindPreviewWindow(const std::string& camera_id, WId window_id);
   bool ToggleMediapipe(bool enable, std::string* err);
   bool ToggleYolo(bool enable, std::string* err);
+  bool ToggleMultimodal(bool enable, std::string* err);
+  void SetMultimodalPrompt(const std::string& prompt);
 
   bool mediapipe_enabled() const;
   bool yolo_enabled() const;
+  bool multimodal_enabled() const;
   bool zenoh_enabled() const;
   bool result_publishing_enabled() const;
   bool entity_registered() const;
@@ -52,6 +56,7 @@ class RuntimeManager : public QObject {
   void PreviewCameraFailed(QString camera_id, QString reason, bool fatal);
   void MediapipeResultReady(rkstudio::vision::MediapipeResult result);
   void YoloResultReady(rkstudio::vision::YoloResult result);
+  void MultimodalResultReady(rkstudio::vision::MultimodalResult result);
 
  private:
   void SetState(AppState state);
@@ -66,6 +71,7 @@ class RuntimeManager : public QObject {
 
   media::MediaEngine* media_engine_ = nullptr;
   media::VisionEngine* vision_engine_ = nullptr;
+  media::MultimodalEngine* multimodal_engine_ = nullptr;
   rkinfra::ZenohPublisher zenoh_publisher_;
   QTimer* entity_registration_timer_ = nullptr;
   bool entity_registered_ = false;
@@ -73,3 +79,5 @@ class RuntimeManager : public QObject {
 };
 
 }  // namespace rkstudio::runtime
+
+Q_DECLARE_METATYPE(rkstudio::vision::MultimodalResult)

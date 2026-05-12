@@ -36,17 +36,33 @@ struct AudioSource {
 };
 
 struct MediapipeHardwareConfig {
-  std::string detector_model;   // resolved at runtime if empty
-  std::string landmark_model;   // resolved at runtime if empty
+  std::string detector_model;
+  std::string landmark_model;
 };
 
 struct YoloHardwareConfig {
-  std::string model;             // resolved at runtime if empty
+  std::string model;
   std::vector<std::string> class_names;
   int fps = 5;
   double confidence_threshold = 0.25;
   double nms_threshold = 0.45;
   int max_detections = 50;
+};
+
+struct MultimodalConfig {
+  std::string python_exec = "python3";
+  std::string script_path = "../pointhand.py";
+  std::string base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+  std::string model = "qwen3-vl-flash";
+  std::string api_key_env = "DASHSCOPE_API_KEY";
+  std::string scene = "pointing_object";
+  int request_timeout_ms = 8'000;
+  int cooldown_ms = 3'000;
+  int hold_frames = 6;
+  double min_gesture_score = 0.65;
+  double max_motion_norm = 0.18;
+  int jpeg_quality = 85;
+  bool save_request_frames = true;
 };
 
 struct RtspConfig {
@@ -69,7 +85,7 @@ struct ZenohConfig {
 
 struct EntityRegistrationConfig {
   std::string entity_id = "helmet_001";
-  std::string display_name = "张三的头盔";
+  std::string display_name = "helmet_demo";
   std::string owner = "operator_01";
   std::string device_type = "helmet";
   std::string provides_channels = "video_out,mediapipe";
@@ -82,6 +98,7 @@ struct BoardConfig {
   std::vector<std::string> sink_priority{"ximagesink", "glimagesink"};
   std::optional<MediapipeHardwareConfig> mediapipe;
   std::optional<YoloHardwareConfig> yolo;
+  std::optional<MultimodalConfig> multimodal;
   std::optional<RtspConfig> rtsp;
   std::optional<ZenohConfig> zenoh;
   EntityRegistrationConfig entity_registration;

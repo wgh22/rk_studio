@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -55,6 +56,10 @@ class VisionEngine : public QObject {
   bool ToggleMediapipe(bool enable, std::string* err);
   bool ToggleYolo(bool enable, std::string* err);
   bool SyncForState(AppState state, std::string* err);
+  bool TakeLatestMediapipeSnapshotJpeg(const std::filesystem::path& output_dir,
+                                       int jpeg_quality,
+                                       std::string* output_path,
+                                       std::string* err) const;
   void StopPipelines();
   void StopAll();
 
@@ -106,6 +111,8 @@ class VisionEngine : public QObject {
   QTimer* yolo_poll_timer_ = nullptr;
   std::mutex mediapipe_frame_mu_;
   std::mutex yolo_frame_mu_;
+  mutable std::mutex latest_mediapipe_frame_mu_;
+  std::optional<rkstudio::vision::FrameRef> latest_mediapipe_frame_;
   bool mediapipe_enabled_ = false;
   bool yolo_enabled_ = false;
   bool mediapipe_logged_path_ = false;

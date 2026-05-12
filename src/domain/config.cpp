@@ -195,6 +195,35 @@ bool ValidateBoardConfig(const BoardConfig& config, std::string* err) {
       return false;
     }
   }
+  if (config.multimodal.has_value()) {
+    const auto& multimodal = *config.multimodal;
+    if (multimodal.python_exec.empty() ||
+        multimodal.script_path.empty() ||
+        multimodal.base_url.empty() ||
+        multimodal.model.empty() ||
+        multimodal.api_key_env.empty() ||
+        multimodal.scene.empty()) {
+      if (err) {
+        *err = "multimodal python/script/base_url/model/api_key_env/scene must not be empty";
+      }
+      return false;
+    }
+    if (multimodal.request_timeout_ms <= 0 || multimodal.cooldown_ms < 0 ||
+        multimodal.hold_frames <= 0 || multimodal.jpeg_quality <= 0 ||
+        multimodal.jpeg_quality > 100) {
+      if (err) {
+        *err = "multimodal timeout/cooldown/hold_frames/jpeg_quality values are invalid";
+      }
+      return false;
+    }
+    if (multimodal.min_gesture_score < 0.0 || multimodal.min_gesture_score > 1.0 ||
+        multimodal.max_motion_norm < 0.0) {
+      if (err) {
+        *err = "multimodal min_gesture_score/max_motion_norm values are invalid";
+      }
+      return false;
+    }
+  }
   if (config.zenoh.has_value()) {
     const auto& zenoh = *config.zenoh;
     if (zenoh.mode != "peer" && zenoh.mode != "client" && zenoh.mode != "router") {
@@ -415,6 +444,38 @@ bool LoadBoardConfig(const std::string& path, BoardConfig* config, std::string* 
   if (yolo.model.empty()) {
     parsed.yolo.reset();
   }
+
+  if (const auto* multimodal_table = root["multimodal"].as_table()) {
+    static const std::unordered_set<std::string> kAllowed{
+        "python_exec", "script_path", "base_url", "model", "api_key_env", "scene",
+        "request_timeout_ms", "cooldown_ms", "hold_frames", "min_gesture_score",
+        "max_motion_norm", "jpeg_quality", "save_request_frames"};
+    if (!RejectUnknownKeys(*multimodal_table, kAllowed, "multimodal", err)) {
+      return false;
+    }
+    MultimodalConfig multimodal;
+    if (!AssignValue(*multimodal_table, "python_exec", &multimodal.python_exec, "multimodal", err) ||
+        !AssignValue(*multimodal_table, "script_path", &multimodal.script_path, "multimodal", err) ||
+        !AssignValue(*multimodal_table, "base_url", &multimodal.base_url, "multimodal", err) ||
+        !AssignValue(*multimodal_table, "model", &multimodal.model, "multimodal", err) ||
+        !AssignValue(*multimodal_table, "api_key_env", &multimodal.api_key_env, "multimodal", err) ||
+        !AssignValue(*multimodal_table, "scene", &multimodal.scene, "multimodal", err) ||
+        !AssignValue(*multimodal_table, "request_timeout_ms", &multimodal.request_timeout_ms, "multimodal", err) ||
+        !AssignValue(*multimodal_table, "cooldown_ms", &multimodal.cooldown_ms, "multimodal", err) ||
+        !AssignValue(*multimodal_table, "hold_frames", &multimodal.hold_frames, "multimodal", err) ||
+        !AssignValue(*multimodal_table, "min_gesture_score", &multimodal.min_gesture_score, "multimodal", err) ||
+        !AssignValue(*multimodal_table, "max_motion_norm", &multimodal.max_motion_norm, "multimodal", err) ||
+        !AssignValue(*multimodal_table, "jpeg_quality", &multimodal.jpeg_quality, "multimodal", err) ||
+        !AssignValue(*multimodal_table, "save_request_frames", &multimodal.save_request_frames, "multimodal", err)) {
+      return false;
+    }
+    parsed.multimodal = multimodal;
+  }
+
+  if (!parsed.multimodal.has_value()) {
+    parsed.multimodal = MultimodalConfig{};
+  }
+  parsed.multimodal->script_path = ResolveConfigRelativePath(path, parsed.multimodal->script_path);
 
   if (const auto* rtsp_table = root["rtsp"].as_table()) {
     static const std::unordered_set<std::string> kAllowed{

@@ -28,6 +28,21 @@ confidence_threshold = 0.25
 nms_threshold = 0.45
 max_detections = 50
 
+[multimodal]
+python_exec = "python3"
+script_path = "../pointhand.py"
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+model = "qwen3-vl-flash"
+api_key_env = "DASHSCOPE_API_KEY"
+scene = "pointing_object"
+request_timeout_ms = 8000
+cooldown_ms = 3000
+hold_frames = 6
+min_gesture_score = 0.65
+max_motion_norm = 0.18
+jpeg_quality = 85
+save_request_frames = true
+
 [audio.mic0]
 device = "hw:rockchipes8388,0"
 
