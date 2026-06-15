@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <fstream>
 #include <filesystem>
+#include <limits>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -17,6 +19,7 @@
 #include <QSignalBlocker>
 
 #include "rk_studio/infra/runtime.h"
+#include "rk_studio/infra/session_files.h"
 #include "rk_studio/media_core/session_writer.h"
 #include "rk_studio/media_core/vision_engine.h"
 
@@ -26,6 +29,20 @@ namespace {
 constexpr const char* kTransientStatusArmed = "armed";
 constexpr const char* kTransientStatusDisabled = "disabled";
 constexpr const char* kTransientStatusRequesting = "requesting";
+constexpr const char* kTransientStatusMapping = "mapping";
+constexpr const char* kStatusMapped = "mapped";
+
+struct Point2d {
+  double x = 0.0;
+  double y = 0.0;
+};
+
+struct Rect2d {
+  double x1 = 0.0;
+  double y1 = 0.0;
+  double x2 = 0.0;
+  double y2 = 0.0;
+};
 
 std::filesystem::path DefaultTempOutputDir() {
   try {
@@ -60,6 +77,81 @@ bool ParseBboxArray(const QJsonValue& value, rkstudio::vision::RoiRect* bbox) {
   bbox->y1 = static_cast<int>(std::lround(array.at(1).toDouble()));
   bbox->x2 = static_cast<int>(std::lround(array.at(2).toDouble()));
   bbox->y2 = static_cast<int>(std::lround(array.at(3).toDouble()));
+  bbox->x1 = std::clamp(bbox->x1, 0, 1000);
+  bbox->y1 = std::clamp(bbox->y1, 0, 1000);
+  bbox->x2 = std::clamp(bbox->x2, 0, 1000);
+  bbox->y2 = std::clamp(bbox->y2, 0, 1000);
+  return bbox->x2 > bbox->x1 && bbox->y2 > bbox->y1;
+}
+
+Rect2d BboxToFrameRect(const rkstudio::vision::RoiRect& bbox,
+                       int frame_width,
+                       int frame_height,
+                       double expand_ratio) {
+  Rect2d rect;
+  rect.x1 = static_cast<double>(bbox.x1) * frame_width / 1000.0;
+  rect.y1 = static_cast<double>(bbox.y1) * frame_height / 1000.0;
+  rect.x2 = static_cast<double>(bbox.x2) * frame_width / 1000.0;
+  rect.y2 = static_cast<double>(bbox.y2) * frame_height / 1000.0;
+  const double pad_x = (rect.x2 - rect.x1) * expand_ratio;
+  const double pad_y = (rect.y2 - rect.y1) * expand_ratio;
+  rect.x1 = std::max(0.0, rect.x1 - pad_x);
+  rect.y1 = std::max(0.0, rect.y1 - pad_y);
+  rect.x2 = std::min(static_cast<double>(frame_width), rect.x2 + pad_x);
+  rect.y2 = std::min(static_cast<double>(frame_height), rect.y2 + pad_y);
+  return rect;
+}
+
+bool ContainsPoint(const Rect2d& rect, const Point2d& point) {
+  return point.x >= rect.x1 && point.x <= rect.x2 &&
+         point.y >= rect.y1 && point.y <= rect.y2;
+}
+
+Point2d RectCenter(const Rect2d& rect) {
+  return {(rect.x1 + rect.x2) * 0.5, (rect.y1 + rect.y2) * 0.5};
+}
+
+double Distance(const Point2d& a, const Point2d& b) {
+  const double dx = a.x - b.x;
+  const double dy = a.y - b.y;
+  return std::sqrt(dx * dx + dy * dy);
+}
+
+bool SegmentIntersectsRect(const Point2d& start,
+                           const Point2d& end,
+                           const Rect2d& rect,
+                           double* out_t) {
+  const double dx = end.x - start.x;
+  const double dy = end.y - start.y;
+  double t_min = 0.0;
+  double t_max = 1.0;
+
+  const auto clip = [&](double p, double q) {
+    if (std::abs(p) < 1.0e-6) {
+      return q >= 0.0;
+    }
+    const double r = q / p;
+    if (p < 0.0) {
+      if (r > t_max) return false;
+      if (r > t_min) t_min = r;
+    } else {
+      if (r < t_min) return false;
+      if (r < t_max) t_max = r;
+    }
+    return true;
+  };
+
+  if (ContainsPoint(rect, start)) {
+    if (out_t) *out_t = 0.0;
+    return true;
+  }
+  if (!clip(-dx, start.x - rect.x1) ||
+      !clip(dx, rect.x2 - start.x) ||
+      !clip(-dy, start.y - rect.y1) ||
+      !clip(dy, rect.y2 - start.y)) {
+    return false;
+  }
+  if (out_t) *out_t = t_min;
   return true;
 }
 
@@ -89,6 +181,29 @@ std::string JoinSuggestions(const std::vector<std::string>& suggestions) {
   return out.str();
 }
 
+std::string FirstErrorLine(const std::string& text) {
+  const size_t start = text.find_first_not_of(" \t\r\n");
+  if (start == std::string::npos) {
+    return {};
+  }
+  const size_t end = text.find_first_of("\r\n", start);
+  std::string line = text.substr(start, end == std::string::npos ? std::string::npos : end - start);
+  constexpr size_t kMaxLine = 240;
+  if (line.size() > kMaxLine) {
+    line = line.substr(0, kMaxLine - 3) + "...";
+  }
+  return line;
+}
+
+QJsonObject ObjectToJson(const rkstudio::vision::MultimodalObject& object) {
+  QJsonObject root;
+  root.insert(QStringLiteral("id"), QString::fromStdString(object.id));
+  root.insert(QStringLiteral("name"), QString::fromStdString(object.name));
+  root.insert(QStringLiteral("bbox"), RoiToJsonArray(object.bbox));
+  root.insert(QStringLiteral("confidence"), object.confidence);
+  return root;
+}
+
 }  // namespace
 
 MultimodalEngine::MultimodalEngine(QObject* parent)
@@ -114,10 +229,12 @@ MultimodalEngine::~MultimodalEngine() {
 
 void MultimodalEngine::LoadBoardConfig(const BoardConfig& board_config) {
   board_config_ = board_config;
+  object_map_.reset();
 }
 
 void MultimodalEngine::ApplySessionProfile(const SessionProfile& profile) {
   session_profile_ = profile;
+  object_map_.reset();
 }
 
 void MultimodalEngine::SetVisionEngine(VisionEngine* vision_engine) {
@@ -150,7 +267,7 @@ bool MultimodalEngine::SetEnabled(bool enabled, std::string* err) {
     }
     enabled_ = true;
     ResetState(State::kArmed);
-    EmitResult(BuildStatusResult(kTransientStatusArmed, "waiting for stable pointing gesture"),
+    EmitResult(BuildStatusResult(kTransientStatusArmed, "scan table objects before pointing"),
                session_profile_.selected_mediapipe_camera, 0, {});
     return true;
   }
@@ -160,6 +277,58 @@ bool MultimodalEngine::SetEnabled(bool enabled, std::string* err) {
   EmitResult(BuildStatusResult(kTransientStatusDisabled, "multimodal interaction disabled"),
              session_profile_.selected_mediapipe_camera, 0, {});
   return true;
+}
+
+bool MultimodalEngine::StartObjectMapScan(std::string* err) {
+  if (!enabled_) {
+    if (err) *err = "enable multimodal interaction before scanning table objects";
+    return false;
+  }
+  if (state_ == State::kInflight || state_ == State::kMapping) {
+    if (err) *err = "multimodal worker is already running";
+    return false;
+  }
+  const MultimodalConfig* multimodal = config();
+  if (multimodal == nullptr) {
+    if (err) *err = "multimodal config is unavailable";
+    return false;
+  }
+  if (vision_engine_ == nullptr) {
+    if (err) *err = "multimodal engine is missing VisionEngine";
+    return false;
+  }
+  if (session_profile_.selected_mediapipe_camera.empty()) {
+    if (err) *err = "selected_mediapipe_camera is not configured";
+    return false;
+  }
+  if (!last_mediapipe_result_.has_value()) {
+    if (err) *err = "wait for a Mediapipe frame before scanning table objects";
+    return false;
+  }
+
+  const std::filesystem::path output_dir = ActiveOutputDir(err) / "multimodal_frames";
+  std::string snapshot_path;
+  if (!vision_engine_->TakeLatestMediapipeSnapshotJpeg(output_dir, multimodal->jpeg_quality,
+                                                       &snapshot_path, err)) {
+    return false;
+  }
+
+  const vision::MediapipeResult* latest = &*last_mediapipe_result_;
+  const std::string camera_id = latest->camera_id;
+  const uint64_t pts_ns = latest->pts_ns;
+  const int frame_width = latest->frame_width;
+  const int frame_height = latest->frame_height;
+  const QByteArray payload =
+      BuildObjectMapPayload(snapshot_path, camera_id, pts_ns, frame_width, frame_height);
+  return StartWorkerProcess("table_inventory",
+                            snapshot_path,
+                            payload,
+                            "mapping table objects",
+                            State::kMapping,
+                            PendingRequestKind::kObjectMap,
+                            camera_id,
+                            pts_ns,
+                            err);
 }
 
 void MultimodalEngine::SetPromptExtra(const std::string& prompt_extra) {
@@ -184,10 +353,14 @@ void MultimodalEngine::Stop() {
   pending_request_started_ns_ = 0;
   pending_camera_id_.clear();
   pending_pts_ns_ = 0;
+  pending_request_kind_ = PendingRequestKind::kNone;
   state_ = enabled_ ? State::kArmed : State::kDisabled;
 }
 
 void MultimodalEngine::OnMediapipeResult(rkstudio::vision::MediapipeResult result) {
+  if (result.ok && result.camera_id == session_profile_.selected_mediapipe_camera) {
+    last_mediapipe_result_ = result;
+  }
   if (!enabled_ || state_ != State::kArmed) {
     return;
   }
@@ -199,6 +372,19 @@ void MultimodalEngine::OnMediapipeResult(rkstudio::vision::MediapipeResult resul
   const vision::HandResult* hand = SelectTriggerHand(result);
   if (hand == nullptr) {
     stable_pointing_frames_ = 0;
+    if (!last_emitted_target_id_.empty() && ++missed_target_frames_ >= 3) {
+      last_emitted_target_id_.clear();
+      stable_target_id_.clear();
+      stable_target_frames_ = 0;
+      missed_target_frames_ = 0;
+      EmitResult(BuildStatusResult("no_target", "未指向物体", 0.0f),
+                 result.camera_id, result.pts_ns, {});
+    }
+    return;
+  }
+
+  if (object_map_.has_value() && !object_map_->objects.empty()) {
+    EmitLocalHitResult(result, *hand);
     return;
   }
 
@@ -209,15 +395,12 @@ void MultimodalEngine::OnMediapipeResult(rkstudio::vision::MediapipeResult resul
   }
 
   stable_pointing_frames_ = 0;
-  std::string err;
-  if (!StartRequest(result, *hand, &err)) {
-    EmitResult(BuildErrorResult(err, {}, 0.0f), result.camera_id, result.pts_ns, {});
-    BeginCooldown();
-  }
+  EmitResult(BuildStatusResult("no_map", "scan table objects first", 0.0f),
+             result.camera_id, result.pts_ns, {});
 }
 
 void MultimodalEngine::OnProcessFinished(int exit_code, QProcess::ExitStatus exit_status) {
-  if (state_ != State::kInflight) {
+  if (state_ != State::kInflight && state_ != State::kMapping) {
     return;
   }
 
@@ -227,14 +410,54 @@ void MultimodalEngine::OnProcessFinished(int exit_code, QProcess::ExitStatus exi
   const float latency_ms = pending_request_started_ns_ == 0
       ? 0.0f
       : static_cast<float>(rkinfra::ClockMonotonicNs() - pending_request_started_ns_) / 1'000'000.0f;
+  const bool mapping_request = pending_request_kind_ == PendingRequestKind::kObjectMap;
 
   if (exit_status != QProcess::NormalExit || exit_code != 0) {
     const std::string raw = !stderr_data.trimmed().isEmpty()
         ? stderr_data.toStdString()
         : stdout_data.toStdString();
-    EmitResult(BuildErrorResult("multimodal worker exited with failure", raw, latency_ms),
+    std::string summary = "multimodal worker exited with failure";
+    const std::string detail = FirstErrorLine(raw);
+    if (!detail.empty()) {
+      summary += ": " + detail;
+    }
+    EmitResult(BuildErrorResult(summary, raw, latency_ms),
                pending_camera_id_, pending_pts_ns_, pending_image_path_);
-    BeginCooldown();
+    if (mapping_request) {
+      state_ = enabled_ ? State::kArmed : State::kDisabled;
+      pending_request_kind_ = PendingRequestKind::kNone;
+      CleanupPendingImage();
+      process_->close();
+    } else {
+      BeginCooldown();
+    }
+    return;
+  }
+
+  if (mapping_request) {
+    std::string parse_err;
+    std::optional<vision::MultimodalObjectMap> parsed =
+        ParseObjectMapOutput(stdout_data, pending_image_path_, &parse_err);
+    if (!parsed.has_value()) {
+      EmitResult(BuildErrorResult(parse_err, stdout_data.toStdString(), latency_ms),
+                 pending_camera_id_, pending_pts_ns_, pending_image_path_);
+    } else {
+      object_map_ = *parsed;
+      SaveObjectMap(*object_map_);
+      EmitObjectMap(*object_map_);
+
+      vision::MultimodalResult result =
+          BuildStatusResult(kStatusMapped,
+                            "mapped " + std::to_string(object_map_->objects.size()) + " objects",
+                            latency_ms);
+      result.scene = "table_inventory";
+      result.raw = stdout_data.toStdString();
+      EmitResult(result, pending_camera_id_, pending_pts_ns_, pending_image_path_);
+    }
+    state_ = enabled_ ? State::kArmed : State::kDisabled;
+    pending_request_kind_ = PendingRequestKind::kNone;
+    CleanupPendingImage();
+    process_->close();
     return;
   }
 
@@ -253,7 +476,7 @@ void MultimodalEngine::OnProcessFinished(int exit_code, QProcess::ExitStatus exi
 }
 
 void MultimodalEngine::OnProcessError(QProcess::ProcessError error) {
-  if (state_ != State::kInflight) {
+  if (state_ != State::kInflight && state_ != State::kMapping) {
     return;
   }
 
@@ -265,11 +488,18 @@ void MultimodalEngine::OnProcessError(QProcess::ProcessError error) {
   }
   EmitResult(BuildErrorResult(summary, process_->errorString().toStdString(), 0.0f),
              pending_camera_id_, pending_pts_ns_, pending_image_path_);
-  BeginCooldown();
+  if (pending_request_kind_ == PendingRequestKind::kObjectMap) {
+    state_ = enabled_ ? State::kArmed : State::kDisabled;
+    pending_request_kind_ = PendingRequestKind::kNone;
+    CleanupPendingImage();
+    process_->close();
+  } else {
+    BeginCooldown();
+  }
 }
 
 void MultimodalEngine::OnRequestTimeout() {
-  if (state_ != State::kInflight) {
+  if (state_ != State::kInflight && state_ != State::kMapping) {
     return;
   }
   if (process_->state() != QProcess::NotRunning) {
@@ -284,7 +514,14 @@ void MultimodalEngine::OnRequestTimeout() {
                               process_->readAllStandardError().toStdString(),
                               latency_ms),
              pending_camera_id_, pending_pts_ns_, pending_image_path_);
-  BeginCooldown();
+  if (pending_request_kind_ == PendingRequestKind::kObjectMap) {
+    state_ = enabled_ ? State::kArmed : State::kDisabled;
+    pending_request_kind_ = PendingRequestKind::kNone;
+    CleanupPendingImage();
+    process_->close();
+  } else {
+    BeginCooldown();
+  }
 }
 
 void MultimodalEngine::OnCooldownFinished() {
@@ -341,6 +578,33 @@ bool MultimodalEngine::StartRequest(const vision::MediapipeResult& result,
     return false;
   }
 
+  const QByteArray payload = BuildStdinPayload(result, hand, snapshot_path);
+  return StartWorkerProcess(config() ? config()->scene : "pointing_object",
+                            snapshot_path,
+                            payload,
+                            "analyzing current pointing target",
+                            State::kInflight,
+                            PendingRequestKind::kPointing,
+                            result.camera_id,
+                            result.pts_ns,
+                            err);
+}
+
+bool MultimodalEngine::StartWorkerProcess(const std::string& scene,
+                                          const std::string& image_path,
+                                          const QByteArray& payload,
+                                          const std::string& status_summary,
+                                          State inflight_state,
+                                          PendingRequestKind request_kind,
+                                          const std::string& camera_id,
+                                          uint64_t pts_ns,
+                                          std::string* err) {
+  const MultimodalConfig* multimodal = config();
+  if (multimodal == nullptr) {
+    if (err) *err = "multimodal config is unavailable";
+    return false;
+  }
+
   process_->close();
   process_->setProgram(QString::fromStdString(multimodal->python_exec));
   process_->setArguments({
@@ -360,27 +624,31 @@ bool MultimodalEngine::StartRequest(const vision::MediapipeResult& result,
     }
     if (!multimodal->save_request_frames) {
       std::error_code ec;
-      std::filesystem::remove(snapshot_path, ec);
+      std::filesystem::remove(image_path, ec);
     }
     process_->close();
     return false;
   }
 
   pending_request_started_ns_ = rkinfra::ClockMonotonicNs();
-  pending_camera_id_ = result.camera_id;
-  pending_pts_ns_ = result.pts_ns;
-  pending_image_path_ = snapshot_path;
+  pending_request_kind_ = request_kind;
+  pending_camera_id_ = camera_id;
+  pending_pts_ns_ = pts_ns;
+  pending_image_path_ = image_path;
   pending_keep_request_frame_ = multimodal->save_request_frames;
   stable_pointing_frames_ = 0;
-  state_ = State::kInflight;
+  state_ = inflight_state;
 
-  const QByteArray payload = BuildStdinPayload(result, hand, snapshot_path);
   process_->write(payload);
   process_->closeWriteChannel();
   request_timeout_timer_->start(multimodal->request_timeout_ms);
 
-  EmitResult(BuildStatusResult(kTransientStatusRequesting, "analyzing current pointing target"),
-             result.camera_id, result.pts_ns, snapshot_path);
+  vision::MultimodalResult status =
+      BuildStatusResult(inflight_state == State::kMapping ? kTransientStatusMapping
+                                                          : kTransientStatusRequesting,
+                        status_summary);
+  status.scene = scene;
+  EmitResult(status, camera_id, pts_ns, image_path);
   return true;
 }
 
@@ -417,7 +685,8 @@ void MultimodalEngine::EmitResult(vision::MultimodalResult result,
   }
   if (result.status != kTransientStatusArmed &&
       result.status != kTransientStatusDisabled &&
-      result.status != kTransientStatusRequesting) {
+      result.status != kTransientStatusRequesting &&
+      result.status != kTransientStatusMapping) {
     WriteInteractionLine(result, camera_id, pts_ns, image_path);
   }
   emit MultimodalResultReady(result);
@@ -498,6 +767,10 @@ void MultimodalEngine::ResetState(State state) {
   pending_request_started_ns_ = 0;
   pending_camera_id_.clear();
   pending_pts_ns_ = 0;
+  pending_request_kind_ = PendingRequestKind::kNone;
+  stable_target_id_.clear();
+  stable_target_frames_ = 0;
+  missed_target_frames_ = 0;
   CleanupPendingImage();
 }
 
@@ -580,6 +853,206 @@ std::optional<vision::MultimodalResult> MultimodalEngine::ParseProcessOutput(
   return result;
 }
 
+std::optional<vision::MultimodalObjectMap> MultimodalEngine::ParseObjectMapOutput(
+    const QByteArray& stdout_data,
+    const std::string& image_path,
+    std::string* err) const {
+  QJsonParseError parse_error;
+  const QJsonDocument doc = QJsonDocument::fromJson(stdout_data, &parse_error);
+  if (doc.isNull() || !doc.isObject()) {
+    if (err) {
+      *err = "failed to parse object map json: " + parse_error.errorString().toStdString();
+    }
+    return std::nullopt;
+  }
+
+  const QJsonObject root = doc.object();
+  QJsonArray objects_array;
+  if (root.value(QStringLiteral("objects")).isArray()) {
+    objects_array = root.value(QStringLiteral("objects")).toArray();
+  } else if (root.value(QStringLiteral("items")).isArray()) {
+    objects_array = root.value(QStringLiteral("items")).toArray();
+  } else if (root.value(QStringLiteral("detections")).isArray()) {
+    objects_array = root.value(QStringLiteral("detections")).toArray();
+  }
+
+  vision::MultimodalObjectMap object_map;
+  object_map.created_utc = rkinfra::NowUtcIso8601();
+  object_map.camera_id = pending_camera_id_;
+  object_map.pts_ns = pending_pts_ns_;
+  object_map.image_path = image_path;
+  object_map.raw = stdout_data.toStdString();
+  if (last_mediapipe_result_.has_value()) {
+    object_map.frame_width = last_mediapipe_result_->frame_width;
+    object_map.frame_height = last_mediapipe_result_->frame_height;
+  }
+  object_map.frame_width = root.value(QStringLiteral("frame_width")).toInt(object_map.frame_width);
+  object_map.frame_height = root.value(QStringLiteral("frame_height")).toInt(object_map.frame_height);
+
+  int next_id = 1;
+  for (const QJsonValue& entry : objects_array) {
+    if (!entry.isObject()) {
+      continue;
+    }
+    const QJsonObject item = entry.toObject();
+    vision::RoiRect bbox;
+    if (!ParseBboxArray(item.value(QStringLiteral("bbox")), &bbox)) {
+      continue;
+    }
+
+    vision::MultimodalObject object;
+    object.id = item.value(QStringLiteral("id")).toString(
+        QStringLiteral("obj_%1").arg(next_id)).toStdString();
+    object.name = item.value(QStringLiteral("name")).toString(
+        item.value(QStringLiteral("label")).toString(QStringLiteral("object"))).toStdString();
+    object.bbox = bbox;
+    object.confidence = static_cast<float>(
+        item.value(QStringLiteral("confidence")).toDouble(0.7));
+    object_map.objects.push_back(object);
+    ++next_id;
+  }
+
+  return object_map;
+}
+
+void MultimodalEngine::SaveObjectMap(const vision::MultimodalObjectMap& object_map) {
+  std::string err;
+  const std::filesystem::path target_path = ActiveOutputDir(&err) / "multimodal.object_map.json";
+  if (!err.empty()) {
+    return;
+  }
+
+  QJsonObject root;
+  root.insert(QStringLiteral("created_utc"), QString::fromStdString(object_map.created_utc));
+  root.insert(QStringLiteral("camera_id"), QString::fromStdString(object_map.camera_id));
+  root.insert(QStringLiteral("pts_ns"), QString::number(object_map.pts_ns));
+  root.insert(QStringLiteral("frame_width"), object_map.frame_width);
+  root.insert(QStringLiteral("frame_height"), object_map.frame_height);
+  root.insert(QStringLiteral("image_path"), QString::fromStdString(object_map.image_path));
+
+  QJsonArray objects;
+  for (const auto& object : object_map.objects) {
+    objects.push_back(ObjectToJson(object));
+  }
+  root.insert(QStringLiteral("objects"), objects);
+  root.insert(QStringLiteral("raw"), QString::fromStdString(object_map.raw));
+
+  try {
+    std::filesystem::create_directories(target_path.parent_path());
+    std::ofstream file(target_path, std::ios::binary | std::ios::trunc);
+    file << QJsonDocument(root).toJson(QJsonDocument::Indented).toStdString();
+  } catch (const std::exception&) {
+  }
+}
+
+void MultimodalEngine::EmitObjectMap(const vision::MultimodalObjectMap& object_map) {
+  emit ObjectMapReady(object_map);
+}
+
+std::optional<vision::MultimodalTarget> MultimodalEngine::HitTestObjectMap(
+    const vision::MediapipeResult& result,
+    const vision::HandResult& hand) const {
+  if (!object_map_.has_value() || object_map_->objects.empty() ||
+      hand.landmarks.size() < 9 || result.frame_width <= 0 || result.frame_height <= 0) {
+    return std::nullopt;
+  }
+
+  const auto& index_mcp = hand.landmarks[5];
+  const auto& index_tip = hand.landmarks[8];
+  Point2d tip{index_tip.x, index_tip.y};
+  const double dx = static_cast<double>(index_tip.x) - static_cast<double>(index_mcp.x);
+  const double dy = static_cast<double>(index_tip.y) - static_cast<double>(index_mcp.y);
+  const double norm = std::sqrt(dx * dx + dy * dy);
+  if (norm < 4.0) {
+    return std::nullopt;
+  }
+  const double ray_len = std::max(result.frame_width, result.frame_height) * 1.4;
+  const Point2d ray_end{tip.x + dx / norm * ray_len, tip.y + dy / norm * ray_len};
+
+  double best_score = -std::numeric_limits<double>::infinity();
+  const vision::MultimodalObject* best_object = nullptr;
+  for (const auto& object : object_map_->objects) {
+    const Rect2d rect = BboxToFrameRect(object.bbox, result.frame_width, result.frame_height, 0.10);
+    double score = -std::numeric_limits<double>::infinity();
+    const Point2d center = RectCenter(rect);
+    const double frame_diag = std::max(
+        1.0,
+        std::sqrt(static_cast<double>(result.frame_width) * result.frame_width +
+                  static_cast<double>(result.frame_height) * result.frame_height));
+
+    if (ContainsPoint(rect, tip)) {
+      score = std::max(score, 1.10 + 0.20 * object.confidence -
+                                  0.20 * Distance(tip, center) / frame_diag);
+    }
+
+    double t = 1.0;
+    if (SegmentIntersectsRect(tip, ray_end, rect, &t)) {
+      score = std::max(score, 0.78 + 0.32 * (1.0 - t) + 0.20 * object.confidence);
+    }
+
+    if (score > best_score) {
+      best_score = score;
+      best_object = &object;
+    }
+  }
+
+  if (best_object == nullptr || best_score < 0.78) {
+    return std::nullopt;
+  }
+
+  vision::MultimodalTarget target;
+  target.name = best_object->name;
+  target.bbox = best_object->bbox;
+  target.confidence = std::clamp(
+      static_cast<float>(0.55 + 0.35 * std::min(best_score, 1.2) / 1.2),
+      0.0f,
+      0.98f);
+  return target;
+}
+
+void MultimodalEngine::EmitLocalHitResult(const vision::MediapipeResult& result,
+                                          const vision::HandResult& hand) {
+  const uint64_t started_ns = rkinfra::ClockMonotonicNs();
+  std::optional<vision::MultimodalTarget> hit = HitTestObjectMap(result, hand);
+  if (!hit.has_value()) {
+    stable_target_id_.clear();
+    stable_target_frames_ = 0;
+    if (!last_emitted_target_id_.empty() && ++missed_target_frames_ >= 3) {
+      last_emitted_target_id_.clear();
+      missed_target_frames_ = 0;
+      EmitResult(BuildStatusResult("no_target", "未指向物体", 0.0f),
+                 result.camera_id, result.pts_ns, {});
+    }
+    return;
+  }
+
+  const std::string target_id = hit->name + ":" +
+      std::to_string(hit->bbox.x1) + "," + std::to_string(hit->bbox.y1) + "," +
+      std::to_string(hit->bbox.x2) + "," + std::to_string(hit->bbox.y2);
+  if (target_id == stable_target_id_) {
+    ++stable_target_frames_;
+  } else {
+    stable_target_id_ = target_id;
+    stable_target_frames_ = 1;
+  }
+  missed_target_frames_ = 0;
+
+  if (stable_target_frames_ < 3 || target_id == last_emitted_target_id_) {
+    return;
+  }
+
+  last_emitted_target_id_ = target_id;
+  vision::MultimodalResult local_result;
+  local_result.scene = "local_object_map";
+  local_result.status = "ok";
+  local_result.summary = "指向" + hit->name;
+  local_result.intent = "本地指向命中";
+  local_result.target = *hit;
+  local_result.latency_ms =
+      static_cast<float>(rkinfra::ClockMonotonicNs() - started_ns) / 1'000'000.0f;
+  EmitResult(local_result, result.camera_id, result.pts_ns, {});
+}
+
 QByteArray MultimodalEngine::BuildStdinPayload(const vision::MediapipeResult& result,
                                                const vision::HandResult& hand,
                                                const std::string& image_path) const {
@@ -619,6 +1092,22 @@ QByteArray MultimodalEngine::BuildStdinPayload(const vision::MediapipeResult& re
   root.insert(QStringLiteral("image_path"), QString::fromStdString(image_path));
   root.insert(QStringLiteral("prompt_extra"), QString::fromStdString(prompt_extra_));
   root.insert(QStringLiteral("hand_context"), hand_context);
+  return QJsonDocument(root).toJson(QJsonDocument::Compact);
+}
+
+QByteArray MultimodalEngine::BuildObjectMapPayload(const std::string& image_path,
+                                                   const std::string& camera_id,
+                                                   uint64_t pts_ns,
+                                                   int frame_width,
+                                                   int frame_height) const {
+  QJsonObject root;
+  root.insert(QStringLiteral("scene"), QStringLiteral("table_inventory"));
+  root.insert(QStringLiteral("image_path"), QString::fromStdString(image_path));
+  root.insert(QStringLiteral("prompt_extra"), QString::fromStdString(prompt_extra_));
+  root.insert(QStringLiteral("camera_id"), QString::fromStdString(camera_id));
+  root.insert(QStringLiteral("pts_ns"), QString::number(pts_ns));
+  root.insert(QStringLiteral("frame_width"), frame_width);
+  root.insert(QStringLiteral("frame_height"), frame_height);
   return QJsonDocument(root).toJson(QJsonDocument::Compact);
 }
 

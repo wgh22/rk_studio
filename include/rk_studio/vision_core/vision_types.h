@@ -114,6 +114,24 @@ struct MultimodalTarget {
   float confidence = 0.0f;
 };
 
+struct MultimodalObject {
+  std::string id;
+  std::string name;
+  RoiRect bbox;
+  float confidence = 0.0f;
+};
+
+struct MultimodalObjectMap {
+  std::string created_utc;
+  std::string camera_id;
+  uint64_t pts_ns = 0;
+  int frame_width = 0;
+  int frame_height = 0;
+  std::string image_path;
+  std::vector<MultimodalObject> objects;
+  std::string raw;
+};
+
 struct MultimodalResult {
   std::string scene;
   std::string status;

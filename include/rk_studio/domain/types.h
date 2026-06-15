@@ -53,15 +53,15 @@ struct MultimodalConfig {
   std::string python_exec = "python3";
   std::string script_path = "../pointhand.py";
   std::string base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1";
-  std::string model = "qwen3-vl-flash";
+  std::string model = "qwen3.5flash";
   std::string api_key_env = "DASHSCOPE_API_KEY";
   std::string scene = "pointing_object";
-  int request_timeout_ms = 8'000;
+  int request_timeout_ms = 10'000;
   int cooldown_ms = 3'000;
   int hold_frames = 6;
   double min_gesture_score = 0.65;
   double max_motion_norm = 0.18;
-  int jpeg_quality = 85;
+  int jpeg_quality = 75;
   bool save_request_frames = true;
 };
 

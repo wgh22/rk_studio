@@ -25,6 +25,9 @@ class PreviewTileWidget : public QWidget {
   void ClearYoloResult();
   void SetMultimodalResult(const vision::MultimodalResult& result);
   void ClearMultimodalResult();
+  void SetObjectMap(const vision::MultimodalObjectMap& object_map);
+  void ClearObjectMap();
+  void SetObjectMapVisible(bool visible);
 
  signals:
   void WindowRebound(QString camera_id, WId window_id);

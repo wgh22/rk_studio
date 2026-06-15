@@ -61,12 +61,28 @@ class ResultOverlayWidget final : public QWidget {
     update();
   }
 
+  void SetObjectMap(const vision::MultimodalObjectMap& object_map) {
+    object_map_ = object_map;
+    update();
+  }
+
+  void ClearObjectMap() {
+    object_map_.reset();
+    update();
+  }
+
+  void SetObjectMapVisible(bool visible) {
+    object_map_visible_ = visible;
+    update();
+  }
+
  protected:
   void paintEvent(QPaintEvent*) override {
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
     DrawMediapipe(painter, rect());
     DrawYolo(painter, rect());
+    DrawObjectMap(painter, rect());
     DrawMultimodal(painter, rect());
     DrawDebug(painter, rect());
   }
@@ -80,22 +96,9 @@ class ResultOverlayWidget final : public QWidget {
     if (source_w <= 0 || source_h <= 0 || target.width() <= 0 || target.height() <= 0) {
       return QRectF(target);
     }
-    const qreal source_aspect =
-        static_cast<qreal>(source_w) / static_cast<qreal>(std::max(1, source_h));
-    const qreal target_aspect =
-        static_cast<qreal>(target.width()) / static_cast<qreal>(std::max(1, target.height()));
-
-    qreal content_w = target.width();
-    qreal content_h = target.height();
-    if (source_aspect > target_aspect) {
-      content_h = content_w / source_aspect;
-    } else {
-      content_w = content_h * source_aspect;
-    }
-
-    const qreal offset_x = target.left() + (target.width() - content_w) * 0.5;
-    const qreal offset_y = target.top() + (target.height() - content_h) * 0.5;
-    return QRectF(offset_x, offset_y, content_w, content_h);
+    // ximagesink keeps the source frame anchored at the top-left. Extra area
+    // is black when the window is larger; the frame is clipped when smaller.
+    return QRectF(target.left(), target.top(), source_w, source_h);
   }
 
   static QPointF MapPoint(const QRect& target,
@@ -115,6 +118,9 @@ class ResultOverlayWidget final : public QWidget {
     }
     if (yolo_result_.has_value()) {
       return {yolo_result_->frame_width, yolo_result_->frame_height};
+    }
+    if (object_map_.has_value()) {
+      return {object_map_->frame_width, object_map_->frame_height};
     }
     return {0, 0};
   }
@@ -300,9 +306,60 @@ class ResultOverlayWidget final : public QWidget {
                      target_label);
   }
 
+  void DrawObjectMap(QPainter& painter, const QRect& target) {
+    if (!object_map_visible_ && std::getenv("RK_STUDIO_SHOW_OBJECT_MAP") == nullptr) {
+      return;
+    }
+    if (!object_map_.has_value() || object_map_->objects.empty()) {
+      return;
+    }
+
+    const int source_w = object_map_->frame_width > 0
+        ? object_map_->frame_width
+        : CurrentSourceSize().first;
+    const int source_h = object_map_->frame_height > 0
+        ? object_map_->frame_height
+        : CurrentSourceSize().second;
+    if (source_w <= 0 || source_h <= 0) {
+      return;
+    }
+
+    painter.setFont(QFont(painter.font().family(), 9, QFont::DemiBold));
+    const QColor box_color(0, 220, 255, 210);
+    const QColor fill_color(0, 80, 120, 35);
+    for (const auto& object : object_map_->objects) {
+      const float x1 = static_cast<float>(object.bbox.x1) * source_w / 1000.0f;
+      const float y1 = static_cast<float>(object.bbox.y1) * source_h / 1000.0f;
+      const float x2 = static_cast<float>(object.bbox.x2) * source_w / 1000.0f;
+      const float y2 = static_cast<float>(object.bbox.y2) * source_h / 1000.0f;
+      const QRectF box(MapPoint(target, source_w, source_h, x1, y1),
+                       MapPoint(target, source_w, source_h, x2, y2));
+      const QRectF normalized = box.normalized();
+
+      painter.setPen(QPen(box_color, 1.5));
+      painter.setBrush(fill_color);
+      painter.drawRect(normalized);
+
+      const QString label = QString::fromStdString(object.name);
+      const QRect label_rect = painter.fontMetrics().boundingRect(label).adjusted(-4, -2, 4, 2);
+      QRectF label_box(normalized.left(), normalized.top() - label_rect.height(),
+                       label_rect.width(), label_rect.height());
+      if (label_box.top() < target.top()) {
+        label_box.moveTop(normalized.top());
+      }
+      painter.fillRect(label_box, QColor(0, 220, 255, 190));
+      painter.setPen(Qt::black);
+      painter.drawText(label_box.adjusted(4, 0, -4, 0),
+                       Qt::AlignVCenter | Qt::AlignLeft,
+                       label);
+    }
+  }
+
   std::optional<vision::MediapipeResult> mediapipe_result_;
   std::optional<vision::YoloResult> yolo_result_;
   std::optional<vision::MultimodalResult> multimodal_result_;
+  std::optional<vision::MultimodalObjectMap> object_map_;
+  bool object_map_visible_ = false;
 };
 
 }  // namespace
@@ -469,6 +526,27 @@ void PreviewTileWidget::ClearMultimodalResult() {
   UpdateOverlayGeometry();
   if (auto* overlay = static_cast<ResultOverlayWidget*>(overlay_)) {
     overlay->ClearMultimodalResult();
+  }
+}
+
+void PreviewTileWidget::SetObjectMap(const vision::MultimodalObjectMap& object_map) {
+  UpdateOverlayGeometry();
+  if (auto* overlay = static_cast<ResultOverlayWidget*>(overlay_)) {
+    overlay->SetObjectMap(object_map);
+  }
+}
+
+void PreviewTileWidget::ClearObjectMap() {
+  UpdateOverlayGeometry();
+  if (auto* overlay = static_cast<ResultOverlayWidget*>(overlay_)) {
+    overlay->ClearObjectMap();
+  }
+}
+
+void PreviewTileWidget::SetObjectMapVisible(bool visible) {
+  UpdateOverlayGeometry();
+  if (auto* overlay = static_cast<ResultOverlayWidget*>(overlay_)) {
+    overlay->SetObjectMapVisible(visible);
   }
 }
 

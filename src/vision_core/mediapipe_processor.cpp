@@ -23,7 +23,7 @@
 namespace rkstudio::vision {
 namespace {
 
-constexpr int kMaxHands = 2;
+constexpr int kMaxHands = 1;
 
 std::vector<cv::Point2f> ExtractLandmarkPoints(const mediapipe_demo::HandLandmarks& landmarks) {
   std::vector<cv::Point2f> points;
@@ -110,18 +110,62 @@ float PointDist(const cv::Point2f& a, const cv::Point2f& b) {
   return std::sqrt(PointDistSq(a, b));
 }
 
-float Dot(const cv::Point2f& a, const cv::Point2f& b) {
-  return a.x * b.x + a.y * b.y;
-}
-
-float ProjectFromWrist(const std::vector<cv::Point2f>& points, int index, const cv::Point2f& axis) {
-  return Dot(points[index] - points[0], axis);
-}
-
 struct GestureRecognition {
   std::string gesture;
   float score = 0.0f;
 };
+
+struct FingerState {
+  bool extended = false;
+  bool folded = false;
+  float mcp_tip = 0.0f;
+  float tip_palm = 0.0f;
+  float pip_palm = 0.0f;
+  float straightness = 0.0f;
+};
+
+float SafeRatio(float numerator, float denominator) {
+  return denominator > 1.0e-3f ? numerator / denominator : 0.0f;
+}
+
+float ScoreRamp(float value, float start, float end) {
+  if (end <= start) {
+    return value >= end ? 1.0f : 0.0f;
+  }
+  return std::clamp((value - start) / (end - start), 0.0f, 1.0f);
+}
+
+FingerState AnalyzeFinger(const std::vector<cv::Point2f>& points,
+                          int mcp,
+                          int pip,
+                          int dip,
+                          int tip,
+                          const cv::Point2f& palm_center,
+                          float palm_size) {
+  FingerState state;
+  const float mcp_pip = PointDist(points[mcp], points[pip]);
+  const float pip_dip = PointDist(points[pip], points[dip]);
+  const float dip_tip = PointDist(points[dip], points[tip]);
+  const float chain_len = mcp_pip + pip_dip + dip_tip;
+  state.mcp_tip = PointDist(points[mcp], points[tip]);
+  state.tip_palm = PointDist(points[tip], palm_center);
+  state.pip_palm = PointDist(points[pip], palm_center);
+  const float dip_palm = PointDist(points[dip], palm_center);
+  state.straightness = SafeRatio(state.mcp_tip, chain_len);
+
+  const bool far_from_base = state.mcp_tip > 0.58f * palm_size;
+  const bool straight_enough = state.straightness > 0.70f;
+  const bool tip_outward = state.tip_palm > state.pip_palm + 0.06f * palm_size ||
+                           state.tip_palm > 0.70f * palm_size;
+  state.extended = far_from_base && straight_enough && tip_outward;
+
+  const bool near_palm = state.tip_palm < 0.72f * palm_size;
+  const bool short_to_base = state.mcp_tip < 0.54f * palm_size;
+  const bool curled_back = state.straightness < 0.68f &&
+                           state.tip_palm <= dip_palm + 0.12f * palm_size;
+  state.folded = near_palm || short_to_base || curled_back;
+  return state;
+}
 
 GestureRecognition RecognizeHandGesture(const std::vector<cv::Point2f>& points) {
   GestureRecognition result;
@@ -134,42 +178,32 @@ GestureRecognition RecognizeHandGesture(const std::vector<cv::Point2f>& points) 
   const float palm_len = PointDist(wrist, middle_mcp);
   const float palm_width = PointDist(points[5], points[17]);
   const float palm_size = std::max({palm_len, palm_width, 1.0f});
-  cv::Point2f palm_axis = middle_mcp - wrist;
-  const float axis_len = std::max(PointDist(wrist, middle_mcp), 1.0f);
-  palm_axis.x /= axis_len;
-  palm_axis.y /= axis_len;
 
   const cv::Point2f palm_center =
       (wrist + points[5] + points[9] + points[13] + points[17]) * 0.2f;
 
-  constexpr std::array<std::array<int, 3>, 4> kFingers = {{
-      {{5, 6, 8}},
-      {{9, 10, 12}},
-      {{13, 14, 16}},
-      {{17, 18, 20}},
+  constexpr std::array<std::array<int, 4>, 4> kFingers = {{
+      {{5, 6, 7, 8}},
+      {{9, 10, 11, 12}},
+      {{13, 14, 15, 16}},
+      {{17, 18, 19, 20}},
   }};
 
   int folded_count = 0;
   int extended_count = 0;
   std::array<bool, 4> finger_extended{};
   std::array<bool, 4> finger_folded{};
+  std::array<FingerState, 4> finger_states{};
   for (size_t finger_index = 0; finger_index < kFingers.size(); ++finger_index) {
     const auto& finger = kFingers[finger_index];
-    const int mcp = finger[0];
-    const int pip = finger[1];
-    const int tip = finger[2];
-    const float tip_proj = ProjectFromWrist(points, tip, palm_axis);
-    const float pip_proj = ProjectFromWrist(points, pip, palm_axis);
-    const bool extended_by_axis = tip_proj > pip_proj + 0.16f * palm_size;
-    const bool extended_far_from_mcp = PointDist(points[tip], points[mcp]) > 0.62f * palm_size;
-    const bool folded_by_axis = tip_proj < pip_proj + 0.06f * palm_size;
-    const bool folded_near_palm = PointDist(points[tip], palm_center) < 0.72f * palm_size ||
-                                  PointDist(points[tip], points[mcp]) < 0.55f * palm_size;
-    if (extended_by_axis && extended_far_from_mcp) {
+    FingerState state = AnalyzeFinger(points, finger[0], finger[1], finger[2], finger[3],
+                                      palm_center, palm_size);
+    finger_states[finger_index] = state;
+    if (state.extended) {
       ++extended_count;
       finger_extended[finger_index] = true;
     }
-    if (folded_by_axis || folded_near_palm) {
+    if (state.folded) {
       ++folded_count;
       finger_folded[finger_index] = true;
     }
@@ -205,17 +239,41 @@ GestureRecognition RecognizeHandGesture(const std::vector<cv::Point2f>& points) 
   const bool middle_folded = finger_folded[1];
   const bool ring_folded = finger_folded[2];
   const bool little_folded = finger_folded[3];
-  const float index_length = PointDist(points[5], points[8]);
+  const int folded_non_index_count =
+      (middle_folded ? 1 : 0) + (ring_folded ? 1 : 0) + (little_folded ? 1 : 0);
+  const float index_length = finger_states[0].mcp_tip;
+  const float max_other_length =
+      std::max({finger_states[1].mcp_tip, finger_states[2].mcp_tip, finger_states[3].mcp_tip});
+  const float max_other_tip_palm =
+      std::max({finger_states[1].tip_palm, finger_states[2].tip_palm, finger_states[3].tip_palm});
+  const bool index_straight_pointing =
+      index_extended ||
+      (finger_states[0].straightness > 0.68f &&
+       index_length > 0.62f * palm_size &&
+       finger_states[0].tip_palm > finger_states[0].pip_palm + 0.04f * palm_size);
+  const bool index_dominates_folded_fingers =
+      index_length > max_other_length + 0.10f * palm_size ||
+      finger_states[0].tip_palm > max_other_tip_palm + 0.10f * palm_size;
   const float middle_spacing = PointDist(points[8], points[12]);
-  if (index_extended && middle_folded && ring_folded && little_folded &&
-      index_length > 0.72f * palm_size &&
-      middle_spacing > 0.18f * palm_size) {
+  const bool separated_from_middle =
+      middle_spacing > 0.10f * palm_size ||
+      index_length > finger_states[1].mcp_tip + 0.14f * palm_size;
+  if (index_straight_pointing &&
+      folded_non_index_count >= 2 &&
+      index_dominates_folded_fingers &&
+      separated_from_middle) {
     result.gesture = "pointing_index";
-    result.score = std::clamp(
-        0.62f +
-            std::min(0.12f, (index_length / std::max(palm_size, 1.0f) - 0.72f) * 0.35f) +
-            (thumb_folded ? 0.05f : 0.0f),
-        0.0f, 1.0f);
+    const float length_score = ScoreRamp(SafeRatio(index_length, palm_size), 0.62f, 0.88f);
+    const float straight_score = ScoreRamp(finger_states[0].straightness, 0.68f, 0.88f);
+    const float dominance_score =
+        ScoreRamp(index_length - max_other_length, 0.06f * palm_size, 0.22f * palm_size);
+    result.score = std::clamp(0.64f +
+                                  0.12f * length_score +
+                                  0.10f * straight_score +
+                                  0.06f * (static_cast<float>(folded_non_index_count) / 3.0f) +
+                                  0.05f * dominance_score +
+                                  (thumb_folded ? 0.03f : 0.0f),
+                              0.0f, 0.96f);
     return result;
   }
 
@@ -389,6 +447,12 @@ class MediapipeProcessor final : public IMediapipeProcessor {
 
     mediapipe_demo::RoiRect roi_rect = *current_roi;
     hand.roi = RoiRect{roi_rect.x1, roi_rect.y1, roi_rect.x2, roi_rect.y2};
+    if (!mediapipe_demo::IsUsableRoi(roi_rect, frame.width, frame.height)) {
+      tracker.Reset();
+      hand.tracking_mode = TrackingMode::kNoHand;
+      hand.roi.reset();
+      return hand;
+    }
 
     const cv::Rect roi_cv(roi_rect.x1, roi_rect.y1, roi_rect.x2 - roi_rect.x1,
                            roi_rect.y2 - roi_rect.y1);
@@ -526,15 +590,20 @@ class MediapipeProcessor final : public IMediapipeProcessor {
         detections = detector_.InferMulti(det_input, det_meta, pipeline_config_.detector_score_threshold, kMaxHands);
       }
 
+      std::vector<mediapipe_demo::PalmDetection> valid_detections;
+      std::vector<mediapipe_demo::RoiRect> valid_det_rois;
+      valid_detections.reserve(detections.size());
+      valid_det_rois.reserve(detections.size());
       for (const auto& det : detections) {
         auto roi = mediapipe_demo::MakeRoiFromDetection(det.bbox, det_meta, frame.width, frame.height,
                                                          pipeline_config_.det_scale);
         if (roi.has_value()) {
-          det_rois.push_back(*roi);
-        } else {
-          det_rois.push_back({});  // placeholder
+          valid_detections.push_back(det);
+          valid_det_rois.push_back(*roi);
         }
       }
+      detections = std::move(valid_detections);
+      det_rois = std::move(valid_det_rois);
 
       // Match detections to trackers
       auto assignments = MatchDetectionsToTrackers(detections, det_rois, trackers_);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -8,6 +9,7 @@
 
 #include <QObject>
 #include <QTimer>
+#include <opencv2/core.hpp>
 
 #include "rk_studio/domain/types.h"
 #include "rk_studio/media_core/frame_converter.h"
@@ -60,6 +62,10 @@ class VisionEngine : public QObject {
                                        int jpeg_quality,
                                        std::string* output_path,
                                        std::string* err) const;
+  bool TakeMediapipeFrameForPts(uint64_t pts_ns,
+                                cv::Mat* rgb_frame,
+                                uint64_t* frame_pts_ns,
+                                std::string* err) const;
   void StopPipelines();
   void StopAll();
 
@@ -113,6 +119,7 @@ class VisionEngine : public QObject {
   std::mutex yolo_frame_mu_;
   mutable std::mutex latest_mediapipe_frame_mu_;
   std::optional<rkstudio::vision::FrameRef> latest_mediapipe_frame_;
+  std::deque<rkstudio::vision::FrameRef> mediapipe_frame_history_;
   bool mediapipe_enabled_ = false;
   bool yolo_enabled_ = false;
   bool mediapipe_logged_path_ = false;

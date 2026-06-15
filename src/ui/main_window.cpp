@@ -72,6 +72,23 @@ QString FormatMultimodalResult(const vision::MultimodalResult& result) {
   return lines.join('\n');
 }
 
+QString FormatObjectMap(const vision::MultimodalObjectMap& object_map) {
+  QStringList lines;
+  lines << QString("Object map: %1 item(s)").arg(static_cast<int>(object_map.objects.size()));
+  int shown = 0;
+  for (const auto& object : object_map.objects) {
+    lines << QString("%1. %2 (%3)")
+                 .arg(++shown)
+                 .arg(QString::fromStdString(object.name))
+                 .arg(object.confidence, 0, 'f', 2);
+    if (shown >= 8 && static_cast<size_t>(shown) < object_map.objects.size()) {
+      lines << QString("... +%1 more").arg(static_cast<int>(object_map.objects.size()) - shown);
+      break;
+    }
+  }
+  return lines.join('\n');
+}
+
 }  // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
@@ -87,6 +104,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
   connect(runtime_manager_, &runtime::RuntimeManager::YoloResultReady, this, &MainWindow::OnYoloResult);
   connect(runtime_manager_, &runtime::RuntimeManager::MultimodalResultReady,
           this, &MainWindow::OnMultimodalResult);
+  connect(runtime_manager_, &runtime::RuntimeManager::ObjectMapReady,
+          this, &MainWindow::OnObjectMapReady);
 
   if (QFileInfo::exists(board_config_path_) && QFileInfo::exists(profile_path_)) {
     LoadConfigFiles();
@@ -122,6 +141,9 @@ void MainWindow::BuildUi() {
   mediapipe_toggle_button_ = new QPushButton(QStringLiteral("Start Mediapipe"), side_panel);
   yolo_toggle_button_ = new QPushButton(QStringLiteral("Start YOLO"), side_panel);
   multimodal_toggle_button_ = new QPushButton(QStringLiteral("Enable Multimodal"), side_panel);
+  overlay_record_button_ = new QPushButton(QStringLiteral("Start Overlay Recording"), side_panel);
+  scan_boxes_toggle_button_ = new QPushButton(QStringLiteral("Show Scan Boxes"), side_panel);
+  object_map_scan_button_ = new QPushButton(QStringLiteral("Scan Table Objects"), side_panel);
   record_button_->setEnabled(false);
   rtsp_button_->setEnabled(false);
   entity_registry_button_->setEnabled(false);
@@ -129,6 +151,9 @@ void MainWindow::BuildUi() {
   mediapipe_toggle_button_->setEnabled(false);
   yolo_toggle_button_->setEnabled(false);
   multimodal_toggle_button_->setEnabled(false);
+  overlay_record_button_->setEnabled(false);
+  scan_boxes_toggle_button_->setEnabled(false);
+  object_map_scan_button_->setEnabled(false);
 
   state_label_ = new QLabel(QStringLiteral("State: Idle"), side_panel);
   summary_label_ = new QLabel(QStringLiteral("Waiting for config"), side_panel);
@@ -154,6 +179,9 @@ void MainWindow::BuildUi() {
   side_layout->addWidget(mediapipe_toggle_button_);
   side_layout->addWidget(yolo_toggle_button_);
   side_layout->addWidget(multimodal_toggle_button_);
+  side_layout->addWidget(overlay_record_button_);
+  side_layout->addWidget(scan_boxes_toggle_button_);
+  side_layout->addWidget(object_map_scan_button_);
   side_layout->addWidget(multimodal_prompt_edit_);
   side_layout->addWidget(state_label_);
   side_layout->addWidget(summary_label_);
@@ -173,6 +201,9 @@ void MainWindow::BuildUi() {
   connect(mediapipe_toggle_button_, &QPushButton::clicked, this, &MainWindow::ToggleMediapipe);
   connect(yolo_toggle_button_, &QPushButton::clicked, this, &MainWindow::ToggleYolo);
   connect(multimodal_toggle_button_, &QPushButton::clicked, this, &MainWindow::ToggleMultimodal);
+  connect(overlay_record_button_, &QPushButton::clicked, this, &MainWindow::ToggleOverlayRecording);
+  connect(scan_boxes_toggle_button_, &QPushButton::clicked, this, &MainWindow::ToggleScanBoxes);
+  connect(object_map_scan_button_, &QPushButton::clicked, this, &MainWindow::ScanTableObjects);
   connect(multimodal_prompt_edit_, &QLineEdit::textChanged, this, [this](const QString& text) {
     runtime_manager_->SetMultimodalPrompt(text.toStdString());
   });
@@ -229,6 +260,8 @@ void MainWindow::LoadConfigFiles() {
   runtime_manager_->LoadBoardConfig(board_config);
   runtime_manager_->ApplySessionProfile(profile);
   runtime_manager_->SetMultimodalPrompt(multimodal_prompt_edit_->text().toStdString());
+  object_map_available_ = false;
+  scan_boxes_visible_ = false;
   RebuildTiles();
   OnStateChanged(runtime_manager_->state());
   SetStatus(QString("Loaded %1 camera(s)").arg(profile.preview_cameras.size()));
@@ -311,6 +344,7 @@ void MainWindow::OnStateChanged(rkstudio::AppState state) {
     bool mediapipe_enabled;
     bool yolo_enabled;
     bool multimodal_enabled;
+    bool overlay_record_enabled;
   };
 
   static const auto kTable = [] {
@@ -324,12 +358,14 @@ void MainWindow::OnStateChanged(rkstudio::AppState state) {
         true,
         true,
         true,
-        true};
+        true,
+        false};
     t[rkstudio::AppState::kPreviewing] = {
         "Previewing",
         QStringLiteral("Stop Preview"), true,
         QStringLiteral("Start Recording"), true,
         QStringLiteral("Start RTSP"), true,
+        true,
         true,
         true,
         true,
@@ -344,6 +380,7 @@ void MainWindow::OnStateChanged(rkstudio::AppState state) {
         false,
         false,
         false,
+        false,
         false};
     t[rkstudio::AppState::kStreaming] = {
         "Streaming",
@@ -354,12 +391,14 @@ void MainWindow::OnStateChanged(rkstudio::AppState state) {
         true,
         true,
         true,
-        true};
+        true,
+        false};
     t[rkstudio::AppState::kError] = {
         "Error",
         QStringLiteral("Start Preview"), true,
         QStringLiteral("Start Recording"), false,
         QStringLiteral("Start RTSP"), false,
+        false,
         false,
         false,
         false,
@@ -403,10 +442,25 @@ void MainWindow::OnStateChanged(rkstudio::AppState state) {
   multimodal_toggle_button_->setText(runtime_manager_->multimodal_enabled()
                                          ? QStringLiteral("Disable Multimodal")
                                          : QStringLiteral("Enable Multimodal"));
+  overlay_record_button_->setText(runtime_manager_->overlay_recording()
+                                      ? QStringLiteral("Stop Overlay Recording")
+                                      : QStringLiteral("Start Overlay Recording"));
+  scan_boxes_toggle_button_->setText(scan_boxes_visible_
+                                         ? QStringLiteral("Hide Scan Boxes")
+                                         : QStringLiteral("Show Scan Boxes"));
   mediapipe_toggle_button_->setEnabled(row.mediapipe_enabled);
   yolo_toggle_button_->setEnabled(row.yolo_enabled);
   multimodal_toggle_button_->setEnabled(
       row.multimodal_enabled &&
+      runtime_manager_->mediapipe_enabled() &&
+      runtime_manager_->board_config().multimodal.has_value());
+  overlay_record_button_->setEnabled(
+      (row.overlay_record_enabled && runtime_manager_->mediapipe_enabled()) ||
+      runtime_manager_->overlay_recording());
+  scan_boxes_toggle_button_->setEnabled(object_map_available_);
+  object_map_scan_button_->setEnabled(
+      state == rkstudio::AppState::kPreviewing &&
+      runtime_manager_->multimodal_enabled() &&
       runtime_manager_->mediapipe_enabled() &&
       runtime_manager_->board_config().multimodal.has_value());
   multimodal_prompt_edit_->setEnabled(multimodal_toggle_button_->isEnabled());
@@ -448,11 +502,15 @@ void MainWindow::ToggleMediapipe() {
   }
 
   if (!enabling) {
+    object_map_available_ = false;
+    scan_boxes_visible_ = false;
     const QString camera_id =
         QString::fromStdString(runtime_manager_->session_profile().selected_mediapipe_camera);
     if (const auto it = tiles_.find(camera_id); it != tiles_.end()) {
       it->second->ClearMediapipeResult();
       it->second->ClearMultimodalResult();
+      it->second->ClearObjectMap();
+      it->second->SetObjectMapVisible(false);
     }
     multimodal_result_label_->setText(QStringLiteral("Multimodal result: idle"));
   }
@@ -513,12 +571,65 @@ void MainWindow::ToggleMultimodal() {
   }
 
   if (!enabling) {
+    object_map_available_ = false;
+    scan_boxes_visible_ = false;
     const QString camera_id =
         QString::fromStdString(runtime_manager_->session_profile().selected_mediapipe_camera);
     if (const auto it = tiles_.find(camera_id); it != tiles_.end()) {
       it->second->ClearMultimodalResult();
+      it->second->ClearObjectMap();
+      it->second->SetObjectMapVisible(false);
     }
   }
+  OnStateChanged(runtime_manager_->state());
+}
+
+void MainWindow::ToggleScanBoxes() {
+  if (!object_map_available_) {
+    scan_boxes_visible_ = false;
+    OnStateChanged(runtime_manager_->state());
+    return;
+  }
+  scan_boxes_visible_ = !scan_boxes_visible_;
+  const QString camera_id =
+      QString::fromStdString(runtime_manager_->session_profile().selected_mediapipe_camera);
+  if (const auto it = tiles_.find(camera_id); it != tiles_.end()) {
+    it->second->SetObjectMapVisible(scan_boxes_visible_);
+  }
+  AppendLog(scan_boxes_visible_ ? QStringLiteral("[multimodal] scan boxes shown")
+                                : QStringLiteral("[multimodal] scan boxes hidden"));
+  OnStateChanged(runtime_manager_->state());
+}
+
+void MainWindow::ToggleOverlayRecording() {
+  const bool starting = !runtime_manager_->overlay_recording();
+  std::string err;
+  if (!runtime_manager_->ToggleOverlayRecording(&err)) {
+    QMessageBox::warning(this, QStringLiteral("Overlay Recording Error"), QString::fromStdString(err));
+    OnStateChanged(runtime_manager_->state());
+    return;
+  }
+  AppendLog(starting ? QStringLiteral("[overlay] recording started")
+                     : QStringLiteral("[overlay] recording stopped"));
+  OnStateChanged(runtime_manager_->state());
+}
+
+void MainWindow::ScanTableObjects() {
+  std::string err;
+  if (!runtime_manager_->ScanMultimodalObjectMap(&err)) {
+    QMessageBox::warning(this, QStringLiteral("Object Map Error"), QString::fromStdString(err));
+    OnStateChanged(runtime_manager_->state());
+    return;
+  }
+  object_map_available_ = false;
+  scan_boxes_visible_ = false;
+  const QString camera_id =
+      QString::fromStdString(runtime_manager_->session_profile().selected_mediapipe_camera);
+  if (const auto it = tiles_.find(camera_id); it != tiles_.end()) {
+    it->second->SetObjectMapVisible(false);
+  }
+  multimodal_result_label_->setText(QStringLiteral("Object map: scanning..."));
+  AppendLog(QStringLiteral("[multimodal] mapping table objects"));
   OnStateChanged(runtime_manager_->state());
 }
 
@@ -529,10 +640,8 @@ void MainWindow::OnMultimodalResult(rkstudio::vision::MultimodalResult result) {
       QString::fromStdString(runtime_manager_->session_profile().selected_mediapipe_camera);
   if (const auto it = tiles_.find(camera_id); it != tiles_.end()) {
     if (runtime_manager_->state() == rkstudio::AppState::kPreviewing &&
-        result.status != "disabled" &&
-        result.status != "armed" &&
-        result.status != "requesting" &&
-        (result.target.has_value() || !result.summary.empty())) {
+        result.status == "ok" &&
+        result.target.has_value()) {
       it->second->SetMultimodalResult(result);
     } else {
       it->second->ClearMultimodalResult();
@@ -542,6 +651,22 @@ void MainWindow::OnMultimodalResult(rkstudio::vision::MultimodalResult result) {
   AppendLog(QString("[multimodal] %1: %2")
                 .arg(QString::fromStdString(result.status))
                 .arg(QString::fromStdString(result.summary)));
+}
+
+void MainWindow::OnObjectMapReady(rkstudio::vision::MultimodalObjectMap object_map) {
+  multimodal_result_label_->setText(FormatObjectMap(object_map));
+  object_map_available_ = !object_map.objects.empty();
+  scan_boxes_visible_ = false;
+
+  const QString camera_id = QString::fromStdString(object_map.camera_id);
+  if (const auto it = tiles_.find(camera_id); it != tiles_.end()) {
+    it->second->SetObjectMap(object_map);
+    it->second->SetObjectMapVisible(false);
+  }
+
+  AppendLog(QString("[multimodal] object map: %1 item(s)")
+                .arg(static_cast<int>(object_map.objects.size())));
+  OnStateChanged(runtime_manager_->state());
 }
 
 }  // namespace rkstudio::ui

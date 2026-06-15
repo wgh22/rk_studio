@@ -1,6 +1,8 @@
 #pragma once
 
 #include <string>
+#include <memory>
+#include <optional>
 
 #include <QObject>
 #include <QTimer>
@@ -10,6 +12,7 @@
 #include "rk_studio/infra/zenoh_publisher.h"
 #include "rk_studio/media_core/media_engine.h"
 #include "rk_studio/media_core/multimodal_engine.h"
+#include "rk_studio/media_core/overlay_video_recorder.h"
 #include "rk_studio/media_core/vision_engine.h"
 
 namespace rkstudio::runtime {
@@ -38,11 +41,14 @@ class RuntimeManager : public QObject {
   bool ToggleMediapipe(bool enable, std::string* err);
   bool ToggleYolo(bool enable, std::string* err);
   bool ToggleMultimodal(bool enable, std::string* err);
+  bool ScanMultimodalObjectMap(std::string* err);
+  bool ToggleOverlayRecording(std::string* err);
   void SetMultimodalPrompt(const std::string& prompt);
 
   bool mediapipe_enabled() const;
   bool yolo_enabled() const;
   bool multimodal_enabled() const;
+  bool overlay_recording() const;
   bool zenoh_enabled() const;
   bool result_publishing_enabled() const;
   bool entity_registered() const;
@@ -57,6 +63,7 @@ class RuntimeManager : public QObject {
   void MediapipeResultReady(rkstudio::vision::MediapipeResult result);
   void YoloResultReady(rkstudio::vision::YoloResult result);
   void MultimodalResultReady(rkstudio::vision::MultimodalResult result);
+  void ObjectMapReady(rkstudio::vision::MultimodalObjectMap object_map);
 
  private:
   void SetState(AppState state);
@@ -72,6 +79,8 @@ class RuntimeManager : public QObject {
   media::MediaEngine* media_engine_ = nullptr;
   media::VisionEngine* vision_engine_ = nullptr;
   media::MultimodalEngine* multimodal_engine_ = nullptr;
+  std::unique_ptr<media::OverlayVideoRecorder> overlay_recorder_;
+  std::optional<vision::MultimodalResult> latest_multimodal_result_;
   rkinfra::ZenohPublisher zenoh_publisher_;
   QTimer* entity_registration_timer_ = nullptr;
   bool entity_registered_ = false;
@@ -81,3 +90,4 @@ class RuntimeManager : public QObject {
 }  // namespace rkstudio::runtime
 
 Q_DECLARE_METATYPE(rkstudio::vision::MultimodalResult)
+Q_DECLARE_METATYPE(rkstudio::vision::MultimodalObjectMap)

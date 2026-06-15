@@ -4,6 +4,7 @@
 #include <cctype>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <utility>
@@ -43,6 +44,18 @@ cv::Mat FrameRefToRgbMat(const rkstudio::vision::FrameRef& frame) {
   }
   return cv::Mat(frame.height, frame.width, CV_8UC3,
                  const_cast<uint8_t*>(frame.mapped_ptr), frame.stride);
+}
+
+bool CopyFrameRefToRgbMat(const rkstudio::vision::FrameRef& frame, cv::Mat* output) {
+  if (output == nullptr) {
+    return false;
+  }
+  cv::Mat rgb = FrameRefToRgbMat(frame);
+  if (rgb.empty()) {
+    return false;
+  }
+  *output = rgb.clone();
+  return !output->empty();
 }
 
 std::string DeriveSelfpathDevice(const std::string& mainpath_device, std::string* err) {
@@ -412,6 +425,7 @@ void VisionEngine::StopMediapipeProcessor() {
   {
     std::lock_guard<std::mutex> lock(latest_mediapipe_frame_mu_);
     latest_mediapipe_frame_.reset();
+    mediapipe_frame_history_.clear();
   }
 }
 
@@ -438,6 +452,10 @@ void VisionEngine::OnMediapipeSample(GstSample* sample) {
   {
     std::lock_guard<std::mutex> lock(latest_mediapipe_frame_mu_);
     latest_mediapipe_frame_ = *rgb_frame;
+    mediapipe_frame_history_.push_back(*rgb_frame);
+    while (mediapipe_frame_history_.size() > 12) {
+      mediapipe_frame_history_.pop_front();
+    }
   }
 
   vision::VisionFrame vision_frame;
@@ -643,6 +661,52 @@ bool VisionEngine::TakeLatestMediapipeSnapshotJpeg(const std::filesystem::path& 
   }
 
   *output_path = output_file.string();
+  return true;
+}
+
+bool VisionEngine::TakeMediapipeFrameForPts(uint64_t pts_ns,
+                                            cv::Mat* rgb_frame,
+                                            uint64_t* frame_pts_ns,
+                                            std::string* err) const {
+  if (rgb_frame == nullptr) {
+    if (err) *err = "rgb frame pointer is null";
+    return false;
+  }
+
+  vision::FrameRef selected_frame;
+  bool has_frame = false;
+  {
+    std::lock_guard<std::mutex> lock(latest_mediapipe_frame_mu_);
+    if (!mediapipe_frame_history_.empty()) {
+      auto best = mediapipe_frame_history_.begin();
+      uint64_t best_delta = std::numeric_limits<uint64_t>::max();
+      for (auto it = mediapipe_frame_history_.begin(); it != mediapipe_frame_history_.end(); ++it) {
+        const uint64_t delta = it->pts_ns > pts_ns ? it->pts_ns - pts_ns : pts_ns - it->pts_ns;
+        if (delta < best_delta) {
+          best_delta = delta;
+          best = it;
+        }
+      }
+      selected_frame = *best;
+      has_frame = true;
+    } else if (latest_mediapipe_frame_.has_value()) {
+      selected_frame = *latest_mediapipe_frame_;
+      has_frame = true;
+    }
+  }
+
+  if (!has_frame) {
+    if (err) *err = "no Mediapipe RGB frame is available";
+    return false;
+  }
+
+  if (!CopyFrameRefToRgbMat(selected_frame, rgb_frame)) {
+    if (err) *err = "selected Mediapipe frame is not a valid RGB image";
+    return false;
+  }
+  if (frame_pts_ns != nullptr) {
+    *frame_pts_ns = selected_frame.pts_ns;
+  }
   return true;
 }
 

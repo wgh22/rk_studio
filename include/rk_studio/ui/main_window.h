@@ -30,6 +30,9 @@ class MainWindow : public QMainWindow {
   void ToggleMediapipe();
   void ToggleYolo();
   void ToggleMultimodal();
+  void ToggleOverlayRecording();
+  void ToggleScanBoxes();
+  void ScanTableObjects();
   void OnStateChanged(rkstudio::AppState state);
   void OnTelemetryObserved(rkstudio::TelemetryEvent event);
   void OnPreviewFailure(QString camera_id, QString reason, bool fatal);
@@ -37,6 +40,7 @@ class MainWindow : public QMainWindow {
   void OnMediapipeResult(rkstudio::vision::MediapipeResult result);
   void OnYoloResult(rkstudio::vision::YoloResult result);
   void OnMultimodalResult(rkstudio::vision::MultimodalResult result);
+  void OnObjectMapReady(rkstudio::vision::MultimodalObjectMap object_map);
 
  private:
   void BuildUi();
@@ -60,11 +64,16 @@ class MainWindow : public QMainWindow {
   QPushButton* mediapipe_toggle_button_ = nullptr;
   QPushButton* yolo_toggle_button_ = nullptr;
   QPushButton* multimodal_toggle_button_ = nullptr;
+  QPushButton* overlay_record_button_ = nullptr;
+  QPushButton* scan_boxes_toggle_button_ = nullptr;
+  QPushButton* object_map_scan_button_ = nullptr;
   QLineEdit* multimodal_prompt_edit_ = nullptr;
   QLabel* multimodal_result_label_ = nullptr;
   QPlainTextEdit* log_view_ = nullptr;
   std::map<QString, PreviewTileWidget*> tiles_;
   int telemetry_ok_skip_counter_ = 0;
+  bool object_map_available_ = false;
+  bool scan_boxes_visible_ = false;
 };
 
 }  // namespace rkstudio::ui

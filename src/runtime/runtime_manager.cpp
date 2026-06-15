@@ -1,9 +1,16 @@
 #include "rk_studio/runtime/runtime_manager.h"
 
 #include <cstddef>
+#include <filesystem>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
+
+#include <opencv2/core.hpp>
+
+#include "rk_studio/infra/runtime.h"
 
 namespace rkstudio::runtime {
 namespace {
@@ -34,13 +41,15 @@ std::string JsonString(const std::string& value) {
 RuntimeManager::RuntimeManager(QObject* parent) : QObject(parent) {
   qRegisterMetaType<rkstudio::AppState>();
   qRegisterMetaType<rkstudio::TelemetryEvent>();
-  qRegisterMetaType<rkstudio::vision::MediapipeResult>();
-  qRegisterMetaType<rkstudio::vision::YoloResult>();
-  qRegisterMetaType<rkstudio::vision::MultimodalResult>();
+    qRegisterMetaType<rkstudio::vision::MediapipeResult>();
+    qRegisterMetaType<rkstudio::vision::YoloResult>();
+    qRegisterMetaType<rkstudio::vision::MultimodalResult>();
+    qRegisterMetaType<rkstudio::vision::MultimodalObjectMap>();
 
   media_engine_ = new media::MediaEngine(this);
   vision_engine_ = new media::VisionEngine(this);
   multimodal_engine_ = new media::MultimodalEngine(this);
+  overlay_recorder_ = std::make_unique<media::OverlayVideoRecorder>();
   vision_engine_->SetZenohPublisher(&zenoh_publisher_);
   multimodal_engine_->SetVisionEngine(vision_engine_);
   entity_registration_timer_ = new QTimer(this);
@@ -66,6 +75,15 @@ RuntimeManager::RuntimeManager(QObject* parent) : QObject(parent) {
   connect(vision_engine_, &media::VisionEngine::MediapipeResultReady,
           this, [this](const vision::MediapipeResult& result) {
             media_engine_->UpdateMediapipeResult(result);
+            if (overlay_recorder_ && overlay_recorder_->active() && result.ok) {
+              cv::Mat rgb;
+              uint64_t frame_pts_ns = 0;
+              std::string frame_err;
+              if (vision_engine_->TakeMediapipeFrameForPts(result.pts_ns, &rgb, &frame_pts_ns, &frame_err)) {
+                (void)frame_pts_ns;
+                overlay_recorder_->Submit(std::move(rgb), result, latest_multimodal_result_);
+              }
+            }
             emit MediapipeResultReady(result);
           });
   connect(vision_engine_, &media::VisionEngine::YoloResultReady,
@@ -76,7 +94,12 @@ RuntimeManager::RuntimeManager(QObject* parent) : QObject(parent) {
   connect(vision_engine_, &media::VisionEngine::MediapipeResultReady,
           multimodal_engine_, &media::MultimodalEngine::OnMediapipeResult);
   connect(multimodal_engine_, &media::MultimodalEngine::MultimodalResultReady,
-          this, &RuntimeManager::MultimodalResultReady);
+          this, [this](const vision::MultimodalResult& result) {
+            latest_multimodal_result_ = result;
+            emit MultimodalResultReady(result);
+          });
+  connect(multimodal_engine_, &media::MultimodalEngine::ObjectMapReady,
+          this, &RuntimeManager::ObjectMapReady);
 
   vision_engine_->SetCallbacks({
       [this](const TelemetryEvent& event) {
@@ -132,6 +155,9 @@ bool RuntimeManager::StartRecording(std::string* err) {
     if (err) *err = "cannot start recording in current state";
     return false;
   }
+  if (overlay_recorder_) {
+    overlay_recorder_->Stop();
+  }
 
   if (state_ == AppState::kPreviewing) {
     media_engine_->StopPreview();
@@ -160,6 +186,9 @@ bool RuntimeManager::StartRtsp(std::string* err) {
   if (state_ != AppState::kIdle && state_ != AppState::kPreviewing) {
     if (err) *err = "cannot start RTSP in current state";
     return false;
+  }
+  if (overlay_recorder_) {
+    overlay_recorder_->Stop();
   }
 
   if (state_ == AppState::kPreviewing) {
@@ -298,6 +327,9 @@ void RuntimeManager::StopRecording() {
   if (state_ != AppState::kRecording) {
     return;
   }
+  if (overlay_recorder_) {
+    overlay_recorder_->Stop();
+  }
   vision_engine_->StopPipelines();
   vision_engine_->SetSessionWriter(nullptr);
   multimodal_engine_->SetSessionWriter(nullptr);
@@ -313,6 +345,9 @@ void RuntimeManager::StopRecording() {
 void RuntimeManager::StopPreview() {
   if (state_ != AppState::kPreviewing) {
     return;
+  }
+  if (overlay_recorder_) {
+    overlay_recorder_->Stop();
   }
   media_engine_->StopPreview();
   SetState(AppState::kIdle);
@@ -335,6 +370,9 @@ void RuntimeManager::StopResultPublishing() {
 }
 
 void RuntimeManager::StopAll() {
+  if (overlay_recorder_) {
+    overlay_recorder_->Stop();
+  }
   StopEntityRegistrationHeartbeat();
   entity_registered_ = false;
   zenoh_publisher_.Stop();
@@ -372,6 +410,9 @@ bool RuntimeManager::ToggleMediapipe(bool enable, std::string* err) {
     return false;
   }
   if (!enable) {
+    if (overlay_recorder_) {
+      overlay_recorder_->Stop();
+    }
     if (multimodal_engine_->enabled()) {
       std::string multimodal_err;
       multimodal_engine_->SetEnabled(false, &multimodal_err);
@@ -416,6 +457,47 @@ bool RuntimeManager::ToggleMultimodal(bool enable, std::string* err) {
   return multimodal_engine_->SetEnabled(enable, err);
 }
 
+bool RuntimeManager::ScanMultimodalObjectMap(std::string* err) {
+  if (state_ != AppState::kPreviewing) {
+    if (err) *err = "start preview before scanning table objects";
+    return false;
+  }
+  if (!vision_engine_->mediapipe_enabled()) {
+    if (err) *err = "start Mediapipe before scanning table objects";
+    return false;
+  }
+  if (!multimodal_engine_->enabled()) {
+    if (err) *err = "enable multimodal interaction before scanning table objects";
+    return false;
+  }
+  return multimodal_engine_->StartObjectMapScan(err);
+}
+
+bool RuntimeManager::ToggleOverlayRecording(std::string* err) {
+  if (!overlay_recorder_) {
+    if (err) *err = "overlay recorder is unavailable";
+    return false;
+  }
+  if (overlay_recorder_->active()) {
+    overlay_recorder_->Stop();
+    return true;
+  }
+  if (state_ != AppState::kPreviewing) {
+    if (err) *err = "start preview before recording overlay video";
+    return false;
+  }
+  if (!vision_engine_->mediapipe_enabled()) {
+    if (err) *err = "start Mediapipe before recording overlay video";
+    return false;
+  }
+
+  const std::filesystem::path output_dir =
+      std::filesystem::path(media_engine_->session_profile().output_dir) /
+      "overlay-recordings" /
+      ("overlay-" + rkinfra::NowLocalCompact());
+  return overlay_recorder_->Start(output_dir, 15, err);
+}
+
 void RuntimeManager::SetMultimodalPrompt(const std::string& prompt) {
   multimodal_engine_->SetPromptExtra(prompt);
 }
@@ -430,6 +512,10 @@ bool RuntimeManager::yolo_enabled() const {
 
 bool RuntimeManager::multimodal_enabled() const {
   return multimodal_engine_->enabled();
+}
+
+bool RuntimeManager::overlay_recording() const {
+  return overlay_recorder_ && overlay_recorder_->active();
 }
 
 bool RuntimeManager::zenoh_enabled() const {
@@ -462,6 +548,9 @@ void RuntimeManager::SetState(AppState state) {
 }
 
 void RuntimeManager::EnterErrorState() {
+  if (overlay_recorder_) {
+    overlay_recorder_->Stop();
+  }
   vision_engine_->StopPipelines();
   vision_engine_->SetSessionWriter(nullptr);
   multimodal_engine_->SetSessionWriter(nullptr);

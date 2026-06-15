@@ -23,10 +23,12 @@ except ImportError:
 
 SCENE_PROMPTS: Dict[str, str] = {
     "pointing_object": (
-        "You analyze pointing-based multimodal interaction on an RK3588 device. "
-        "Use both the image and the structured hand context to decide what object "
-        "the user is mainly pointing at, what the likely interaction intent is, "
-        "and what follow-up suggestions are useful."
+        "用户正在用手指向画面中的一个物体。请只根据原始截图判断被指物体，"
+        "不要解释推理过程。"
+    ),
+    "table_inventory": (
+        "你是桌面物品盘点助手。请识别截图中桌面上所有清晰可见、可被手指指向交互的物品，"
+        "给出每个物品的简短中文名称和位置框。"
     ),
     "gesture_intent": (
         "You analyze hand gesture intent from image evidence plus structured hand context. "
@@ -61,10 +63,17 @@ def require_pillow() -> None:
         raise RuntimeError("missing Python dependency: pillow")
 
 
+def looks_like_api_key(value: str) -> bool:
+    return value.startswith("sk-") or value.startswith("sk_")
+
+
 def build_client(api_key: Optional[str], base_url: str, api_key_env: str) -> Any:
     require_openai_sdk()
+    api_key_env = (api_key_env or "").strip()
+    direct_key = api_key_env if looks_like_api_key(api_key_env) else None
     resolved_key = (
         api_key
+        or direct_key
         or os.getenv(api_key_env)
         or os.getenv("DASHSCOPE_API_KEY")
         or os.getenv("OPENAI_API_KEY")
@@ -90,21 +99,30 @@ def build_prompt(
     if scene not in SCENE_PROMPTS:
         raise ValueError(f"unsupported scene: {scene}")
 
-    output_rule = (
-        "Return JSON only. Do not wrap the answer in markdown. "
-        "Use this schema exactly: "
-        '{"summary": string, "intent": string, "target": {"name": string, "bbox": [x1,y1,x2,y2], "confidence": number} | null, '
-        '"suggestions": string[]}. '
-        "The bbox must use [0,1000] relative coordinates. "
-        "If the pointing target is unclear, set target to null and explain why in summary."
-    )
+    if scene == "table_inventory":
+        output_rule = (
+            "只返回 JSON，不要 Markdown。严格使用 schema："
+            '{"status": "ok", "summary": string, '
+            '"objects": [{"id": string, "name": string, "bbox": [x1,y1,x2,y2], "confidence": number}]}. '
+            "name 用简短中文名；bbox 使用 [0,1000] 相对坐标；只框独立物品，不要框整张桌子、手、背景或阴影。"
+            "物品不确定时少报，不要编造。"
+        )
+    else:
+        output_rule = (
+            "只返回 JSON，不要 Markdown，不要英文长段落。"
+            "严格使用 schema："
+            '{"summary": string, "intent": string, "target": {"name": string, "bbox": [x1,y1,x2,y2], "confidence": number} | null, '
+            '"suggestions": string[]}. '
+            "summary 用中文且不超过20字；target.name 用简短中文名；intent 用一句中文短句；"
+            "suggestions 最多2条，每条不超过12字。bbox 使用 [0,1000] 相对坐标。"
+            "如果看不清被指物体，target 设为 null，summary 写“未识别目标”。"
+        )
 
     parts = [SCENE_PROMPTS[scene]]
-    if hand_context:
-        parts.append("Structured hand context:")
-        parts.append(json.dumps(hand_context, ensure_ascii=False, indent=2))
+    # The C++ side still passes hand_context for future use/logging, but stdin
+    # integration intentionally avoids sending landmarks/rays to the VL model.
     if extra_instruction.strip():
-        parts.append(f"Extra constraint: {extra_instruction.strip()}")
+        parts.append(f"补充要求：{extra_instruction.strip()}")
     parts.append(output_rule)
     return "\n\n".join(parts)
 
@@ -123,11 +141,20 @@ def _message_content_to_text(content: Any) -> str:
     return str(content or "")
 
 
-def call_vl_model(client: Any, image_path: str, model: str, prompt: str) -> str:
+def call_vl_model(
+    client: Any,
+    image_path: str,
+    model: str,
+    prompt: str,
+    max_tokens: int = 160,
+    temperature: float = 0.0,
+) -> str:
     image_suffix = Path(image_path).suffix.lower().replace(".", "") or "jpeg"
     base64_image = encode_image_to_base64(image_path)
     response = client.chat.completions.create(
         model=model,
+        temperature=temperature,
+        max_tokens=max_tokens,
         messages=[
             {
                 "role": "user",
@@ -192,6 +219,24 @@ def _clamp_bbox(bbox: Iterable[Any]) -> Optional[List[int]]:
 
 def _is_valid_bbox(bbox: Any) -> bool:
     return _clamp_bbox(bbox) is not None
+
+
+def compact_text(value: Any, limit: int) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if limit > 0 and len(text) > limit:
+        return text[: max(0, limit - 3)].rstrip() + "..."
+    return text
+
+
+def compact_suggestions(values: List[str], max_items: int = 2, limit: int = 12) -> List[str]:
+    compacted: List[str] = []
+    for value in values:
+        item = compact_text(value, limit)
+        if item:
+            compacted.append(item)
+        if len(compacted) >= max_items:
+            break
+    return compacted
 
 
 def collect_detections(data: Any) -> List[Dict[str, Any]]:
@@ -374,7 +419,7 @@ def normalize_model_response(scene: str, data: Any) -> Dict[str, Any]:
             bbox = _clamp_bbox(candidate.get("bbox", []))
             if bbox:
                 target = {
-                    "name": str(candidate.get("name") or candidate.get("label") or "unknown"),
+                    "name": compact_text(candidate.get("name") or candidate.get("label") or "未知", 12),
                     "bbox": bbox,
                     "confidence": float(candidate.get("confidence") or 0.0),
                 }
@@ -383,13 +428,13 @@ def normalize_model_response(scene: str, data: Any) -> Dict[str, Any]:
             if detections:
                 best = select_detections_for_scene(scene, detections)[0]
                 target = {
-                    "name": best.get("name", "unknown"),
+                    "name": compact_text(best.get("name", "未知"), 12),
                     "bbox": best.get("bbox"),
                     "confidence": float(best.get("confidence") or 0.0),
                 }
 
-        summary = str(data.get("summary") or data.get("interaction") or "").strip()
-        intent = str(data.get("intent") or "").strip()
+        summary = compact_text(data.get("summary") or data.get("interaction") or "", 20)
+        intent = compact_text(data.get("intent") or "", 28)
         status = str(data.get("status") or "").strip() or status
         if isinstance(data.get("suggestions"), list):
             suggestions = [str(item).strip() for item in data["suggestions"] if str(item).strip()]
@@ -405,10 +450,12 @@ def normalize_model_response(scene: str, data: Any) -> Dict[str, Any]:
     elif status == "ok":
         status = "no_target"
 
+    suggestions = compact_suggestions(suggestions)
+
     if not summary:
-        summary = f"Primary pointing target appears to be {target['name']}." if target else "No confident pointing target was identified."
+        summary = f"指向{target['name']}" if target else "未识别目标"
     if not intent and target:
-        intent = f"Inspect or reference {target['name']}."
+        intent = compact_text(f"查看{target['name']}", 28)
 
     return {
         "scene": scene,
@@ -417,6 +464,44 @@ def normalize_model_response(scene: str, data: Any) -> Dict[str, Any]:
         "intent": intent,
         "target": target,
         "suggestions": suggestions,
+    }
+
+
+def normalize_object_map_response(data: Any) -> Dict[str, Any]:
+    raw_objects: List[Any] = []
+    if isinstance(data, dict):
+        for key in ("objects", "items", "detections"):
+            if isinstance(data.get(key), list):
+                raw_objects = data[key]
+                break
+    elif isinstance(data, list):
+        raw_objects = data
+
+    if not raw_objects:
+        raw_objects = collect_detections(data)
+
+    objects: List[Dict[str, Any]] = []
+    for index, item in enumerate(raw_objects, start=1):
+        if not isinstance(item, dict):
+            continue
+        bbox = _clamp_bbox(item.get("bbox", []))
+        if not bbox:
+            continue
+        name = compact_text(item.get("name") or item.get("label") or item.get("type") or "物品", 12)
+        objects.append(
+            {
+                "id": compact_text(item.get("id") or f"obj_{index}", 24),
+                "name": name or "物品",
+                "bbox": bbox,
+                "confidence": float(item.get("confidence") or 0.7),
+            }
+        )
+
+    return {
+        "scene": "table_inventory",
+        "status": "ok" if objects else "no_objects",
+        "summary": f"识别到{len(objects)}个物品" if objects else "未识别物品",
+        "objects": objects,
     }
 
 
@@ -436,15 +521,25 @@ def run_stdin_mode(args: argparse.Namespace) -> None:
         raise ValueError(f"image does not exist: {image_path}")
 
     client = build_client(args.api_key, args.base_url, args.api_key_env)
-    request_image_path = (
-        annotate_pointing_frame(image_path, hand_context)
-        if scene == "pointing_object" and isinstance(hand_context, dict)
-        else image_path
+    prompt = build_prompt(scene, prompt_extra, None)
+    request_max_tokens = max(args.max_tokens, 640) if scene == "table_inventory" else args.max_tokens
+    raw_text = call_vl_model(
+        client,
+        image_path,
+        args.model,
+        prompt,
+        max_tokens=request_max_tokens,
+        temperature=args.temperature,
     )
-    prompt = build_prompt(scene, prompt_extra, hand_context if isinstance(hand_context, dict) else None)
-    raw_text = call_vl_model(client, request_image_path, args.model, prompt)
     data = parse_model_json(raw_text)
-    normalized = normalize_model_response(scene, data)
+    normalized = (
+        normalize_object_map_response(data)
+        if scene == "table_inventory"
+        else normalize_model_response(scene, data)
+    )
+    for field in ("camera_id", "pts_ns", "frame_width", "frame_height"):
+        if field in request:
+            normalized[field] = request[field]
     sys.stdout.write(json.dumps(normalized, ensure_ascii=False))
 
 
@@ -470,12 +565,25 @@ def run_cli_mode(args: argparse.Namespace) -> None:
 
     client = timed("build_client", build_client, args.api_key, args.base_url, args.api_key_env)
     prompt = timed("build_prompt", build_prompt, args.scene, args.prompt_extra, None)
-    raw_text = timed("call_vl_model", call_vl_model, client, args.image, args.model, prompt)
+    request_max_tokens = max(args.max_tokens, 640) if args.scene == "table_inventory" else args.max_tokens
+    raw_text = timed(
+        "call_vl_model",
+        call_vl_model,
+        client,
+        args.image,
+        args.model,
+        prompt,
+        request_max_tokens,
+        args.temperature,
+    )
     print("Raw model response:")
     print(raw_text)
 
     data = timed("parse_model_json", parse_model_json, raw_text)
-    normalized = timed("normalize_model_response", normalize_model_response, args.scene, data)
+    if args.scene == "table_inventory":
+        normalized = timed("normalize_object_map_response", normalize_object_map_response, data)
+    else:
+        normalized = timed("normalize_model_response", normalize_model_response, args.scene, data)
     print("\nNormalized response:")
     print(json.dumps(normalized, ensure_ascii=False, indent=2))
 
@@ -509,7 +617,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--image", type=str, default="", help="input image path for CLI mode")
     parser.add_argument("--scene", type=str, default="pointing_object", choices=sorted(SCENE_PROMPTS.keys()))
     parser.add_argument("--prompt-extra", type=str, default="", help="extra prompt constraint")
-    parser.add_argument("--model", type=str, default="qwen3-vl-flash", help="vision model name")
+    parser.add_argument("--model", type=str, default="qwen3.5flash", help="vision model name")
+    parser.add_argument("--max-tokens", type=int, default=160, help="maximum generated tokens")
+    parser.add_argument("--temperature", type=float, default=0.0, help="sampling temperature")
     parser.add_argument("--api-key", type=str, default=None, help="explicit API key override")
     parser.add_argument(
         "--api-key-env",

@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <QObject>
@@ -31,6 +32,7 @@ class MultimodalEngine : public QObject {
 
   bool SetEnabled(bool enabled, std::string* err);
   bool enabled() const { return enabled_; }
+  bool StartObjectMapScan(std::string* err);
 
   void SetPromptExtra(const std::string& prompt_extra);
   std::string prompt_extra() const;
@@ -41,6 +43,7 @@ class MultimodalEngine : public QObject {
 
  signals:
   void MultimodalResultReady(rkstudio::vision::MultimodalResult result);
+  void ObjectMapReady(rkstudio::vision::MultimodalObjectMap object_map);
 
  private slots:
   void OnProcessFinished(int exit_code, QProcess::ExitStatus exit_status);
@@ -53,7 +56,14 @@ class MultimodalEngine : public QObject {
     kDisabled,
     kArmed,
     kInflight,
+    kMapping,
     kCooldown,
+  };
+
+  enum class PendingRequestKind {
+    kNone,
+    kPointing,
+    kObjectMap,
   };
 
   const MultimodalConfig* config() const;
@@ -61,6 +71,15 @@ class MultimodalEngine : public QObject {
   bool StartRequest(const vision::MediapipeResult& result,
                     const vision::HandResult& hand,
                     std::string* err);
+  bool StartWorkerProcess(const std::string& scene,
+                          const std::string& image_path,
+                          const QByteArray& payload,
+                          const std::string& status_summary,
+                          State inflight_state,
+                          PendingRequestKind request_kind,
+                          const std::string& camera_id,
+                          uint64_t pts_ns,
+                          std::string* err);
   std::filesystem::path ActiveOutputDir(std::string* err) const;
   bool EnsureInteractionWriter(std::string* err);
   void EmitResult(vision::MultimodalResult result,
@@ -83,9 +102,24 @@ class MultimodalEngine : public QObject {
   std::optional<vision::MultimodalResult> ParseProcessOutput(const QByteArray& stdout_data,
                                                              float latency_ms,
                                                              std::string* err) const;
+  std::optional<vision::MultimodalObjectMap> ParseObjectMapOutput(const QByteArray& stdout_data,
+                                                                  const std::string& image_path,
+                                                                  std::string* err) const;
+  void SaveObjectMap(const vision::MultimodalObjectMap& object_map);
+  void EmitObjectMap(const vision::MultimodalObjectMap& object_map);
+  void EmitLocalHitResult(const vision::MediapipeResult& result,
+                          const vision::HandResult& hand);
+  std::optional<vision::MultimodalTarget> HitTestObjectMap(
+      const vision::MediapipeResult& result,
+      const vision::HandResult& hand) const;
   QByteArray BuildStdinPayload(const vision::MediapipeResult& result,
                                const vision::HandResult& hand,
                                const std::string& image_path) const;
+  QByteArray BuildObjectMapPayload(const std::string& image_path,
+                                   const std::string& camera_id,
+                                   uint64_t pts_ns,
+                                   int frame_width,
+                                   int frame_height) const;
 
   BoardConfig board_config_;
   SessionProfile session_profile_;
@@ -96,8 +130,13 @@ class MultimodalEngine : public QObject {
   QTimer* cooldown_timer_ = nullptr;
   std::string prompt_extra_;
   State state_ = State::kDisabled;
+  PendingRequestKind pending_request_kind_ = PendingRequestKind::kNone;
   bool enabled_ = false;
   int stable_pointing_frames_ = 0;
+  std::string stable_target_id_;
+  int stable_target_frames_ = 0;
+  std::string last_emitted_target_id_;
+  int missed_target_frames_ = 0;
   uint64_t pending_request_started_ns_ = 0;
   std::string pending_camera_id_;
   uint64_t pending_pts_ns_ = 0;
@@ -106,6 +145,8 @@ class MultimodalEngine : public QObject {
   std::unique_ptr<JsonlFileWriter> interaction_writer_;
   std::filesystem::path interaction_writer_path_;
   std::filesystem::path temp_output_dir_;
+  std::optional<vision::MultimodalObjectMap> object_map_;
+  std::optional<vision::MediapipeResult> last_mediapipe_result_;
 };
 
 }  // namespace rkstudio::media

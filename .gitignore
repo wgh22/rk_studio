@@ -11,3 +11,26 @@ config/profile.toml
 *.swp
 *~
 .DS_Store
+rk3588/
+.pycache_check/
+.tmp-hand-eval
+.tmp-paper-preview
+.venv-hand-eval
+
+# Generated quantization experiment artifacts
+export/quant_dataset*/
+export/quant_logs/
+export/*_int8.rknn
+eval_outputs/quant_predictions*/
+eval_outputs/quant_analysis/
+__pycache__/
+outputs/
+
+paper/
+demo_outputs/
+eval_outputs/
+hand_video/
+tmp_uv_test/
+
+# Intermediate model conversion files
+*.onnx

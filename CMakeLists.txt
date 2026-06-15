@@ -13,7 +13,7 @@ set(CMAKE_AUTOUIC ON)
 # Core dependencies.
 find_package(Threads REQUIRED)
 find_package(Qt5 REQUIRED COMPONENTS Core Gui Widgets)
-find_package(OpenCV REQUIRED COMPONENTS core imgproc)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs videoio)
 find_package(zenohc REQUIRED)
 find_package(PkgConfig REQUIRED)
 
@@ -48,6 +48,7 @@ set(RK_STUDIO_SOURCES
   src/media_core/v4l2_pipeline.cpp
   src/media_core/media_engine.cpp
   src/media_core/multimodal_engine.cpp
+  src/media_core/overlay_video_recorder.cpp
   src/media_core/vision_engine.cpp
   src/media_core/session_writer.cpp
   src/media_core/rtsp_server.cpp
@@ -81,6 +82,7 @@ set(RK_STUDIO_HEADERS
   include/rk_studio/media_core/v4l2_pipeline.h
   include/rk_studio/media_core/media_engine.h
   include/rk_studio/media_core/multimodal_engine.h
+  include/rk_studio/media_core/overlay_video_recorder.h
   include/rk_studio/media_core/vision_engine.h
   include/rk_studio/media_core/session_writer.h
   include/rk_studio/ui/preview_tile_widget.h
